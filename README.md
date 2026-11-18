@@ -108,6 +108,27 @@ Good practice:
 - A run that ends with `INTRUDERS` shared the GPU with a process that had no lock: do not use
   its timings.
 
+## Updates
+
+Installed as a clone, gpulock keeps itself up to date. Before each `run`, `hold` and
+`exclusive` it asks the upstream branch of its clone for new commits (about half a second),
+fast-forwards to them, says so, and goes on with the new version:
+
+```console
+[gpulock 14:02:10] UPDATED gpulock 1.1.0 -> 1.2.0 (b1aa45d..3c9e2f1, 2 commit(s); latest: ...). This run uses the new version. What changed: git -C ~/.local/share/gpulock log --oneline b1aa45d..3c9e2f1
+```
+
+- `GPULOCK_UPDATE=notify` only reports that there is a new version; `GPULOCK_UPDATE=off` does
+  not ask.
+- A clone with local changes is not touched; gpulock reports the new version instead. A clone
+  on a branch without an upstream or ahead of its upstream, a clone that belongs to another
+  user, and a plain copy of the file are left alone.
+- When the upstream cannot be reached, the job runs as usual, and gpulock does not ask again
+  for 10 minutes.
+
+The update runs what is pushed to the upstream branch, so point the clone only at a
+repository you trust.
+
 ## Node configuration
 
 `<lock dir>/config.json` is optional and applies to every user. It is honoured only when root

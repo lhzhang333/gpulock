@@ -72,6 +72,22 @@ of the ones that succeeded, and act on them.
 - **`REMINDER you are in exclusive mode`** / **`exclusive mode is still on`**: other users are
   held back for you. If the work is done, run `gpulock exclusive --end` now.
 
+## Updates
+
+gpulock keeps itself up to date. Before each `run`, `hold` and `exclusive` it asks the upstream
+of the clone it lives in for new commits (about half a second), pulls them, and goes on with
+the new version. You do not have to do anything for this, but you have to pass it on:
+
+- **`UPDATED gpulock A -> B ...`** in a job's output: tell the user that gpulock was updated,
+  from which version to which, and what changed (the line names the `git log` command that
+  lists the commits). If the line says `SKILL.md changed`, read this file again before your
+  next GPU job: the rules may be different now.
+- **`UPDATE AVAILABLE ...`**: there is a new version that was not pulled, because the clone has
+  local changes or the pull failed. Tell the user, with the reason the line gives. Do not
+  discard local changes on your own to make the update go through.
+- Do not edit the files of the clone: local changes stop the updates. Do not turn the check
+  off (`GPULOCK_UPDATE=off`, or `notify` to be told without pulling) unless the user asks.
+
 ## Stopping a job
 
 Killing only `gpulock run` or the docker client releases the lock at once while the container

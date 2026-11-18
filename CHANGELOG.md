@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0 (2026-11-18)
+
+### Added
+
+- **Self-update**: installed as a git clone, gpulock asks its upstream for new commits before
+  each `run`, `hold` and `exclusive`, fast-forwards to them, reports the update in the job's
+  output (`UPDATED gpulock A -> B ...`) and goes on with the new version.
+  `GPULOCK_UPDATE=notify` only reports, `off` does not ask. Local changes are never
+  overwritten, and an upstream that cannot be reached does not stop the job.
+
 ## 1.0.0 (2026-11-18)
 
 First release from this repository. Earlier versions were passed around as a single file
