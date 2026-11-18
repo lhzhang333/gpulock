@@ -1,30 +1,40 @@
-"""Unit tests of the pure parts: parsing, command-line recognition and the admission rule."""
+"""Unit tests of the pure parts: parsing, command-line recognition and the queue rules."""
 
 import pytest
 
+NOW = 10000.0
 
-def ticket(pid, gpus=(0,), est=None, state="queued", submitted=None, locked=None):
-    return {
+
+def ticket(pid, user="me", gpus=(0,), state="queued", passed=True, slots=1, **extra):
+    """A job of the queue as other gpulock processes see it; pid doubles as its arrival time."""
+    data = {
+        "user": user,
         "pid": pid,
         "gpus": list(gpus),
-        "est": est,
         "state": state,
-        "submitted": float(pid if submitted is None else submitted),
-        "locked": locked,
+        "passed": passed and state == "queued",
+        "slots": slots,
+        "submitted": float(pid),
+        "admitted": None if state == "backlog" else float(pid),
+    }
+    data.update(extra)
+    return data
+
+
+def claim(user="boss", gpus=(0,), since=NOW - 600, last_active=NOW - 600, planned=None):
+    return {
+        "user": user,
+        "gpus": list(gpus),
+        "since": since,
+        "last_active": last_active,
+        "planned": planned,
+        "note": "",
     }
 
 
 @pytest.mark.parametrize(
     "text, seconds",
-    [
-        ("90", 90),
-        ("90s", 90),
-        ("30m", 1800),
-        ("2h", 7200),
-        ("1h30m", 5400),
-        ("1.5h", 5400),
-        ("1d", 86400),
-    ],
+    [("90", 90), ("90s", 90), ("30m", 1800), ("2h", 7200), ("1h30m", 5400), ("1.5h", 5400)],
 )
 def test_to_seconds(gl, text, seconds):
     assert gl.to_seconds(text) == seconds
@@ -43,7 +53,7 @@ def test_to_seconds_rejects(gl, text):
         (59, "59s"),
         (60, "1m"),
         (90, "1m30s"),
-        (1200, "20m"),
+        (900, "15m"),
         (3600, "1h"),
         (5400, "1h30m"),
     ],
@@ -93,9 +103,8 @@ def test_summarize(gl):
         "docker",
         "exec",
         "c",
-        "run.sh",
     ]
-    assert gl.summarize(argv) == '"bench r1" docker exec c run.sh'
+    assert gl.summarize(argv) == '"bench r1" docker exec c'
     assert gl.summarize(["gpulock", "hold", "-g", "0"]) == "gpulock hold"
     assert gl.summarize(["flock", "-w", "10", "/d/gpu0.lock", "python", "t.py"]) == "python t.py"
 
@@ -106,84 +115,141 @@ def test_one_line(gl):
 
 
 def test_valid_ticket(gl):
-    good = ticket(1, est=60)
+    good = ticket(1)
     assert gl.valid_ticket(good)
     for change in (
         {"gpus": []},
         {"gpus": ["0"]},
         {"state": "?"},
-        {"est": -1},
-        {"est": "5m"},
         {"submitted": None},
+        {"admitted": "x"},
     ):
         assert not gl.valid_ticket(dict(good, **change))
 
 
-class TestJudge:
-    """Per GPU: one job at a time, or declared jobs within the budget; a window lifts it."""
+def test_describe_claim(gl):
+    text = gl.describe_claim(claim(since=NOW - 4500, planned=3600), NOW)
+    assert "on gpu0 since" in text and "(1h15m), planned for 1h, 15m OVER" in text
+    assert gl.describe_claim(claim(), NOW).endswith("no planned duration")
 
-    NOW = 1000.0
 
-    def judge(self, gl, job, others=(), window=(), **policy):
-        return gl.judge(job, list(others), set(window), gl.Policy(**policy), self.NOW)
+class TestFairMode:
+    """A user's jobs join the queue in order, as many at a time as the job allows."""
 
-    def test_first_job_is_admitted(self, gl):
+    def judge(self, gl, job, tickets=(), claims=(), **policy):
+        return gl.judge(job, list(tickets), list(claims), gl.Policy(**policy), NOW)
+
+    def test_first_job_goes_straight_on(self, gl):
         verdict = self.judge(gl, ticket(1, state="backlog"))
-        assert verdict.admit and verdict.mode == "fair"
+        assert verdict.go and verdict.state == "queued" and verdict.mode == "fair"
+        assert verdict.depth == 1
 
-    def test_undeclared_jobs_queue_one_at_a_time(self, gl):
-        verdict = self.judge(
-            gl, ticket(2, state="backlog"), [ticket(1, state="running", locked=990.0)]
-        )
-        assert not verdict.admit and verdict.why == "undeclared"
-        # a declared job behind an undeclared one waits as well, and the other way round
-        assert not self.judge(gl, ticket(2, est=60, state="backlog"), [ticket(1)]).admit
-        assert not self.judge(gl, ticket(2, state="backlog"), [ticket(1, est=60)]).admit
+    def test_one_job_at_a_time_by_default(self, gl):
+        for state in ("queued", "running"):
+            verdict = self.judge(gl, ticket(2, state="backlog"), [ticket(1, state=state)])
+            assert not verdict.go and verdict.state == "backlog" and verdict.why == "slots"
 
-    def test_declared_jobs_share_the_budget(self, gl):
-        queued = [ticket(1, est=300), ticket(2, est=600)]
-        assert self.judge(gl, ticket(3, est=300, state="backlog"), queued).admit  # 20m in total
-        verdict = self.judge(gl, ticket(3, est=301, state="backlog"), queued)
-        assert not verdict.admit and verdict.why == "budget"
-
-    def test_a_running_job_counts_what_it_has_used(self, gl):
-        overrun = ticket(1, est=60, state="running", locked=self.NOW - 900)  # declared 1m, ran 15m
-        assert self.judge(gl, ticket(2, est=300, state="backlog"), [overrun]).admit
-        assert not self.judge(gl, ticket(2, est=301, state="backlog"), [overrun]).admit
+    def test_the_job_says_how_many_may_queue(self, gl):
+        queued = [ticket(1, state="running"), ticket(2)]
+        assert not self.judge(gl, ticket(3, state="backlog", slots=2), queued).go
+        verdict = self.judge(gl, ticket(3, state="backlog", slots=3), queued)
+        assert verdict.go and verdict.depth == 3
 
     def test_backlog_keeps_submission_order(self, gl):
-        earlier = ticket(1, est=1200, state="backlog")
-        verdict = self.judge(gl, ticket(2, est=10, state="backlog"), [earlier])
-        assert not verdict.admit and verdict.why == "order"
-        later = ticket(3, est=10, state="backlog")
-        assert self.judge(gl, ticket(2, est=10, state="backlog"), [later]).admit
+        verdict = self.judge(gl, ticket(2, state="backlog"), [ticket(1, state="backlog")])
+        assert not verdict.go and verdict.why == "order"
+        assert self.judge(gl, ticket(2, state="backlog"), [ticket(3, state="backlog")]).go
+        # a job that cannot go on (Ctrl-Z) does not keep the others waiting
+        stopped = ticket(1, state="backlog", stopped=True)
+        assert self.judge(gl, ticket(2, state="backlog"), [stopped]).go
 
-    def test_budget_is_per_gpu(self, gl):
-        on_gpu1 = [ticket(1, gpus=[1])]
-        assert self.judge(gl, ticket(2, gpus=[0], state="backlog"), on_gpu1).admit
-        assert not self.judge(gl, ticket(2, gpus=[0, 1], state="backlog"), on_gpu1).admit
+    def test_slots_count_per_gpu_and_per_user(self, gl):
+        assert self.judge(gl, ticket(2, gpus=[0], state="backlog"), [ticket(1, gpus=[1])]).go
+        assert not self.judge(gl, ticket(2, gpus=[0, 1], state="backlog"), [ticket(1, gpus=[1])]).go
+        assert self.judge(gl, ticket(2, state="backlog"), [ticket(1, user="other")]).go
 
-    def test_a_long_job_is_exclusive_but_still_queues_alone(self, gl):
-        verdict = self.judge(gl, ticket(1, est=1201, state="backlog"))
-        assert verdict.admit and verdict.mode == "exclusive" and not verdict.via_window
-        assert self.judge(gl, ticket(1, est=1200, state="backlog")).mode == "fair"
-        assert not self.judge(gl, ticket(2, est=1201, state="backlog"), [ticket(1, est=60)]).admit
+    def test_a_queued_job_is_not_sent_back_to_the_backlog(self, gl):
+        verdict = self.judge(gl, ticket(2, passed=False, depth=2), [ticket(1), ticket(3)])
+        assert verdict.go and verdict.state == "queued" and verdict.depth == 2
 
-    def test_a_window_lifts_the_budget(self, gl):
-        queued = [ticket(1), ticket(2, est=3600)]
-        verdict = self.judge(gl, ticket(3, state="backlog"), queued, window=[0])
-        assert verdict.admit and verdict.mode == "exclusive" and verdict.via_window
-        assert not self.judge(gl, ticket(3, gpus=[0, 1], state="backlog"), queued, window=[0]).admit
-        # the user's own order still holds inside a window
-        behind = self.judge(
-            gl, ticket(3, state="backlog"), [ticket(2, state="backlog")], window=[0]
+
+class TestExclusiveMode:
+    """Its user's jobs go first; the others stay in the queue and are let in one at a time."""
+
+    def judge(self, gl, job, tickets=(), claims=(), **policy):
+        return gl.judge(job, list(tickets), list(claims), gl.Policy(**policy), NOW)
+
+    def test_its_user_skips_the_slots(self, gl):
+        queued = [ticket(1, user="boss"), ticket(2, user="boss")]
+        verdict = self.judge(gl, ticket(3, user="boss", state="backlog"), queued, [claim()])
+        assert verdict.go and verdict.mode == "exclusive" and verdict.depth == 3
+        # ... on the GPUs of the mode only
+        other_gpu = self.judge(
+            gl, ticket(3, user="boss", gpus=[0, 1], state="backlog"), queued, [claim()]
         )
-        assert not behind.admit and behind.why == "order"
+        assert not other_gpu.go and other_gpu.mode == "fair"
 
-    def test_overflow_exclusive_admits_and_reports_the_total(self, gl):
-        queued = [ticket(1, est=600), ticket(2, est=600)]
-        verdict = self.judge(gl, ticket(3, est=600, state="backlog"), queued, overflow="exclusive")
-        assert verdict.admit and verdict.mode == "exclusive" and verdict.via_window
-        assert verdict.total == 1800
-        # undeclared jobs still queue one at a time
-        assert not self.judge(gl, ticket(3, state="backlog"), queued, overflow="exclusive").admit
+    def test_others_join_the_queue_but_are_held(self, gl):
+        busy = [ticket(1, user="boss", state="running")]
+        verdict = self.judge(gl, ticket(2, state="backlog"), busy, [claim()])
+        assert not verdict.go and verdict.state == "queued"
+        assert verdict.why == "exclusive" and verdict.held_by == "boss"
+        assert "boss is in exclusive mode on gpu0" in verdict.detail
+        # a job on a GPU that the mode does not cover is not affected
+        assert self.judge(gl, ticket(2, gpus=[1], state="backlog"), busy, [claim()]).go
+
+    def test_others_are_held_while_its_user_may_come_back(self, gl):
+        recent = claim(last_active=NOW - 299)
+        assert not self.judge(gl, ticket(2, state="backlog"), [], [recent]).go
+        idle = claim(last_active=NOW - 300)
+        assert self.judge(gl, ticket(2, state="backlog"), [], [idle]).go
+        assert self.judge(gl, ticket(2, state="backlog"), [], [recent], exclusive_grace=200).go
+
+    def test_others_are_let_in_one_at_a_time(self, gl):
+        idle = claim()
+        for let_in in (ticket(1, user="other", state="running"), ticket(1, user="other")):
+            verdict = self.judge(gl, ticket(2, passed=False), [let_in], [idle])
+            assert not verdict.go and verdict.held_by == "boss"
+        elsewhere = ticket(1, user="other", gpus=[1], state="running")
+        assert self.judge(gl, ticket(2, passed=False), [elsewhere], [idle]).go
+
+    def test_held_jobs_go_on_in_queue_order(self, gl):
+        earlier = ticket(1, user="other", passed=False)
+        verdict = self.judge(gl, ticket(2, passed=False), [earlier], [claim()])
+        assert not verdict.go and verdict.why == "order"
+        assert self.judge(
+            gl, ticket(1, passed=False), [ticket(2, user="other", passed=False)], [claim()]
+        ).go
+        # also right after the mode has ended, and for a job that joins the queue just now
+        assert not self.judge(gl, ticket(2, passed=False), [earlier]).go
+        assert not self.judge(gl, ticket(3, state="backlog"), [earlier]).go
+        # its user does not wait for the jobs that the mode holds
+        boss = self.judge(gl, ticket(3, user="boss", state="backlog"), [earlier], [claim()])
+        assert boss.go
+
+    def test_a_job_that_waits_for_the_lock_is_sent_back(self, gl):
+        waiting = ticket(2)  # passed: it blocks on the GPU lock
+        assert self.judge(gl, waiting, [], []).go
+        assert not self.judge(gl, waiting, [], [claim(last_active=NOW)]).go
+        assert not self.judge(gl, waiting, [ticket(3, user="boss", state="backlog")], [claim()]).go
+
+
+class TestClaimEnd:
+    def end(self, gl, claim_, tickets=(), **policy):
+        return gl.claim_end(claim_, list(tickets), gl.Policy(**policy), NOW)
+
+    def test_on_while_its_user_has_jobs_or_had_one_lately(self, gl):
+        assert self.end(gl, claim(last_active=NOW - 899)) is None
+        assert self.end(gl, claim(last_active=NOW - 5000), [ticket(1, user="boss")]) is None
+
+    def test_ends_without_a_job_of_its_user(self, gl):
+        when, why = self.end(gl, claim(last_active=NOW - 900))
+        assert when == NOW and why == "no job for 15m"
+        # jobs of other users, or on other GPUs, do not keep it on
+        others = [ticket(1, user="other"), ticket(2, user="boss", gpus=[1])]
+        assert self.end(gl, claim(last_active=NOW - 900), others) is not None
+
+    def test_ends_at_the_limit_even_with_jobs(self, gl):
+        old = claim(since=NOW - 4 * 3600, last_active=NOW)
+        when, why = self.end(gl, old, [ticket(1, user="boss", state="running")])
+        assert when == NOW and why == "the 4h limit"

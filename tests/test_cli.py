@@ -1,10 +1,17 @@
-"""End-to-end tests: real gpulock processes on a private lock directory (no GPU needed)."""
+"""End-to-end tests: real gpulock processes on a private lock directory (no GPU needed).
+
+They run as one user. What needs two users (taking turns, exclusive mode holding the jobs of
+others back) is covered by the queue rules in test_units.py and by tests/two_users.sh.
+"""
 
 import fcntl
 import json
 import os
 import signal
+import sys
 import time
+
+SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "gpulock")
 
 
 def what(job):
@@ -21,20 +28,6 @@ def notes(jobs):
     return [what(job) for job in jobs]
 
 
-def post_notice(node, text, sender="someone-else", to="*"):
-    """A notice as another user's gpulock would write it."""
-    record = {
-        "t": time.time(),
-        "from": sender,
-        "pid": 1,
-        "to": to,
-        "kind": "exclusive",
-        "text": text,
-    }
-    with open(os.path.join(node.dir, "notices.jsonl"), "a") as f:
-        f.write(json.dumps(record) + "\n")
-
-
 def queue_files(node, suffix=".json"):
     path = os.path.join(node.dir, "queue")
     return sorted(x for x in os.listdir(path) if x.endswith(suffix)) if os.path.isdir(path) else []
@@ -44,20 +37,19 @@ def queue_files(node, suffix=".json"):
 
 
 def test_run_passes_exit_code_and_records(node):
-    result = node.run("run", "-g", "0", "-t", "5s", "-n", "first", "--", "sh", "-c", "exit 3")
+    result = node.run("run", "-g", "0", "-n", "first", "--", "sh", "-c", "exit 3")
     assert result.returncode == 3
     start, end = node.history()
     assert (start["event"], end["event"]) == ("start", "end")
     assert start["id"] == end["id"]
     assert end["exit"] == 3 and end["note"] == "first" and end["gpus"] == [0]
-    assert end["est"] == 5 and end["mode"] == "fair" and end["backlog_wait"] == 0
+    assert end["mode"] == "fair" and end["depth"] == 1 and end["backlog_wait"] == 0
     assert queue_files(node) == []  # the ticket is gone
 
 
 def test_run_sets_the_environment_of_the_command(node):
-    result = node.run(
-        "run", "-g", "1,2", "--", "sh", "-c", "echo $GPULOCK_HELD/$HIP_VISIBLE_DEVICES"
-    )
+    command = "echo $GPULOCK_HELD/$HIP_VISIBLE_DEVICES"
+    result = node.run("run", "-g", "1,2", "--", "sh", "-c", command)
     assert result.stdout.strip() == "1,2/1,2"
 
 
@@ -68,25 +60,18 @@ def test_run_reports_a_missing_command(node):
 
 
 def test_nested_run_reuses_the_outer_lock(node):
-    inner = f"{os.sys.executable} {os.path.join(os.path.dirname(__file__), '..', 'gpulock')}"
+    inner = f"{sys.executable} {SCRIPT}"
     result = node.run(
-        "run", "-g", "0", "-n", "outer", "--", "sh", "-c", f"{inner} run -g 0 -- echo inside"
+        "run", "-g", "0", "-n", "outer", "--", "sh", "-c", f"{inner} run -g 0 -- echo in"
     )
-    assert result.returncode == 0 and "inside" in result.stdout
+    assert result.returncode == 0 and "in" in result.stdout
     assert "(nested)" in result.stderr
     assert [r["note"] for r in node.history()] == [
         "outer",
         "outer",
     ]  # the inner run is not recorded
-    other = node.run("run", "-g", "0", "--", "sh", "-c", f"{inner} run -g 1 -- echo inside")
+    other = node.run("run", "-g", "0", "--", "sh", "-c", f"{inner} run -g 1 -- echo in")
     assert other.returncode == 2 and "can deadlock" in other.stderr
-
-
-def test_time_from_the_environment(node):
-    node.run("run", "-g", "0", "-n", "env", "--", "true", env={"GPULOCK_TIME": "2m"})
-    assert node.ended()["env"]["est"] == 120
-    bad = node.run("run", "-g", "0", "--", "true", env={"GPULOCK_TIME": "soon"})
-    assert bad.returncode == 2 and "GPULOCK_TIME" in bad.stderr
 
 
 def test_plain_flock_users_are_respected(node):
@@ -107,7 +92,7 @@ def test_plain_flock_users_are_respected(node):
 # --------------------------------------------------------------------------- fair mode
 
 
-def test_undeclared_jobs_run_one_at_a_time_in_order(node):
+def test_jobs_queue_one_at_a_time_in_order(node):
     jobs = [node.start("run", "-g", "0", "-n", "j1", "--", "sleep", "2")]
     node.wait_until(lambda: holder(node) == "j1", what="j1 to hold the GPU")
     for name in ("j2", "j3"):
@@ -122,27 +107,48 @@ def test_undeclared_jobs_run_one_at_a_time_in_order(node):
     assert "waits in your backlog" in jobs[1].stderr.read()
 
 
-def test_declared_jobs_queue_together_within_the_budget(node):
-    node.configure(budget="10m")
-    jobs = [node.start("run", "-g", "0", "-t", "4m", "-n", "d1", "--", "sleep", "2")]
-    node.wait_until(lambda: holder(node) == "d1", what="d1 to hold the GPU")
-    jobs.append(node.start("run", "-g", "0", "-t", "4m", "-n", "d2", "--", "true"))
-    node.wait_until(lambda: notes(node.gpu()["waiting"]) == ["d2"], what="d2 in the GPU queue")
-    jobs.append(node.start("run", "-g", "0", "-t", "4m", "-n", "d3", "--", "true"))  # 12m > 10m
-    node.wait_until(lambda: notes(node.gpu()["backlog"]) == ["d3"], what="d3 in the backlog")
-    assert notes(node.gpu()["waiting"]) == ["d2"]
+def test_queue_option_lets_several_jobs_queue(node):
+    jobs = [node.start("run", "-g", "0", "-q", "2", "-n", "q1", "--", "sleep", "2")]
+    node.wait_until(lambda: holder(node) == "q1", what="q1 to hold the GPU")
+    jobs.append(node.start("run", "-g", "0", "-q", "2", "-n", "q2", "--", "true"))
+    node.wait_until(lambda: notes(node.gpu()["waiting"]) == ["q2"], what="q2 in the GPU queue")
+    jobs.append(node.start("run", "-g", "0", "-q", "2", "-n", "q3", "--", "true"))
+    node.wait_until(lambda: notes(node.gpu()["backlog"]) == ["q3"], what="q3 in the backlog")
+    assert notes(node.gpu()["waiting"]) == ["q2"]
     assert [job.wait(timeout=30) for job in jobs] == [0, 0, 0]
     ended = node.ended()
-    assert ended["d2"]["backlog_wait"] == 0 and ended["d3"]["backlog_wait"] >= 1
-    assert {r["mode"] for r in ended.values()} == {"fair"}
-    assert "over the 10m budget" in jobs[2].stderr.read()
+    assert ended["q2"]["backlog_wait"] == 0 and ended["q3"]["backlog_wait"] >= 1
+    assert (ended["q1"]["depth"], ended["q2"]["depth"]) == (1, 2)
+    assert "limit 2, set with -q" in jobs[2].stderr.read()
+
+
+def test_queue_option_from_the_environment(node):
+    env = {"GPULOCK_QUEUE": "2"}
+    first = node.start("run", "-g", "0", "-n", "e1", "--", "sleep", "2", env=env)
+    node.wait_until(lambda: holder(node) == "e1", what="e1 to hold the GPU")
+    second = node.start("run", "-g", "0", "-n", "e2", "--", "true", env=env)
+    node.wait_until(lambda: notes(node.gpu()["waiting"]) == ["e2"], what="e2 in the GPU queue")
+    assert (first.wait(timeout=20), second.wait(timeout=20)) == (0, 0)
+    assert node.run("run", "-g", "0", "-q", "0", "--", "true").returncode == 2
+    bad = node.run("run", "-g", "0", "--", "true", env={"GPULOCK_QUEUE": "many"})
+    assert bad.returncode == 2 and "GPULOCK_QUEUE" in bad.stderr
+
+
+def test_many_queued_jobs_get_a_reminder(node):
+    node.configure(queue_warn=1)
+    first = node.start("run", "-g", "0", "-q", "5", "-n", "m1", "--", "sleep", "2")
+    node.wait_until(lambda: holder(node) == "m1", what="m1 to hold the GPU")
+    second = node.run("run", "-g", "0", "-q", "5", "-n", "m2", "--", "true")
+    assert first.wait(timeout=20) == 0
+    assert "REMINDER you now have 2 jobs in the queue of gpu0" in second.stderr
+    assert "REMINDER" not in first.stderr.read()
 
 
 def test_a_stale_ticket_does_not_block(node, gl):
     qdir = os.path.join(node.dir, "queue")
     os.makedirs(qdir)
     dead = {"user": gl.current_user(), "pid": 2**22 + 12345, "pid_start": 1.0, "gpus": [0]}
-    dead.update(state="running", submitted=1.0, est=None)
+    dead.update(state="running", submitted=1.0, admitted=1.0)
     with open(os.path.join(qdir, f"{dead['user']}.{dead['pid']}.json"), "w") as f:
         json.dump(dead, f)
     assert node.run("run", "-g", "0", "-n", "alive", "--", "true").returncode == 0
@@ -154,9 +160,7 @@ def test_terminating_a_backlog_job_leaves_the_queue_clean(node):
     first = node.start("run", "-g", "0", "-n", "first", "--", "sleep", "3")
     node.wait_until(lambda: holder(node) == "first", what="the first job to hold the GPU")
     victim = node.start("run", "-g", "0", "-n", "victim", "--", "true")
-    node.wait_until(
-        lambda: notes(node.gpu()["backlog"]) == ["victim"], what="the victim in the backlog"
-    )
+    node.wait_until(lambda: notes(node.gpu()["backlog"]) == ["victim"], what="the victim's backlog")
     victim.send_signal(signal.SIGTERM)
     assert victim.wait(timeout=10) == 128 + signal.SIGTERM
     assert len(queue_files(node)) == 1  # only the first job's ticket
@@ -174,106 +178,102 @@ def test_terminate_is_passed_to_the_running_command(node):
     assert node.gpu()["holder"] is None
 
 
+def test_a_long_hold_reminds_the_owner(node):
+    node.configure(hold_warn="2s")
+    job = node.start("run", "-g", "0", "-n", "slow", "--watch", "1", "--", "sleep", "7")
+    node.wait_until(lambda: node.gpu() and node.gpu()["holder"] and node.gpu()["holder"]["long"])
+    assert "LONG HOLD" in node.run("status").stdout
+    _, err = job.communicate(timeout=30)
+    assert "REMINDER long hold: gpu0 held for" in err and "stop it if it is stuck" in err
+    assert "CPU 0.00 cores" in err  # what the job did lately
+    assert "REMINDER this run held gpu0 for" in err and "more than 2s" in err
+    quick = node.run("run", "-g", "0", "--", "true")
+    assert "REMINDER" not in quick.stderr
+
+
 # --------------------------------------------------------------------------- exclusive mode
 
 
-def test_a_long_declared_job_is_exclusive_and_announced(node):
-    node.configure(budget="10s")
-    result = node.run("run", "-g", "0", "-t", "30s", "-n", "long one", "--", "true")
-    assert result.returncode == 0 and "announced to all users" in result.stderr
-    assert node.ended()["long one"]["mode"] == "exclusive"
-    (notice,) = node.notices()
-    assert notice["to"] == "*" and notice["kind"] == "exclusive"
-    assert "started a long job on gpu0, expected to take 30s" in notice["text"]
-
-
-def test_exclusive_window_lifts_the_budget(node, gl):
+def test_exclusive_mode_on_and_off(node, gl):
     user = gl.current_user()
-    assert node.run("exclusive", "-g", "0", "-n", "no time").returncode == 2
-    assert node.run("exclusive", "-g", "0", "-t", "5h", "-n", "too long").returncode == 2
-    assert "no exclusive window" in node.run("exclusive").stdout
-    opened = node.run("exclusive", "-g", "0", "-t", "10m", "-n", "urgent batch")
-    assert opened.returncode == 0 and "announced to all users" in opened.stderr
-    assert f"{user} is in exclusive mode on gpu0" in node.run("exclusive").stdout
+    assert "not on" in node.run("exclusive").stdout
+    assert node.run("exclusive", "-t", "5m").returncode == 2  # no GPUs
+    assert node.run("exclusive", "-g", "0", "-t", "5h").returncode == 2  # over the limit
+    assert node.run("exclusive", "--end", "-g", "0").returncode == 2
+    assert "not on for you" in node.run("exclusive", "--end").stderr
 
+    on = node.run("exclusive", "-g", "0", "-t", "30m", "-n", "perf series")
+    assert on.returncode == 0 and "you are in exclusive mode on gpu0" in on.stderr
+    assert "REMINDER tell the other users now" in on.stderr
+    shown = node.run("exclusive").stdout
+    assert (
+        f"{user} is in exclusive mode on gpu0" in shown and "planned for 30m: perf series" in shown
+    )
+    claim = node.gpu()["exclusive"]
+    assert (claim["user"], claim["gpus"], claim["planned"]) == (user, [0], 1800)
+    assert f"exclusive mode of {user} on gpu0" in node.run("status").stdout
+
+    off = node.run("exclusive", "--end")
+    assert off.returncode == 0 and "Tell the other users that you are done" in off.stderr
+    assert node.gpu() is None  # nothing is left to show for gpu0
+    start, end = node.exclusive_log()
+    assert (start["event"], end["event"], end["why"]) == ("start", "end", "ended by the user")
+    history = node.run("history").stdout
+    assert (
+        "exclusive mode:" in history and "ended by the user" in history and "perf series" in history
+    )
+
+
+def test_exclusive_mode_lifts_the_queue_limit_for_its_user(node):
+    node.run("exclusive", "-g", "0", "-n", "urgent")
     jobs = [node.start("run", "-g", "0", "-n", "x1", "--", "sleep", "2")]
     node.wait_until(lambda: holder(node) == "x1", what="x1 to hold the GPU")
     jobs.append(node.start("run", "-g", "0", "-n", "x2", "--", "true"))
     node.wait_until(lambda: notes(node.gpu()["waiting"]) == ["x2"], what="x2 in the GPU queue")
     gpu = node.gpu()
     assert gpu["backlog"] == [] and gpu["waiting"][0]["mode"] == "exclusive"
-    assert [w["reason"] for w in gpu["exclusive"]] == ["urgent batch"]
     assert [job.wait(timeout=30) for job in jobs] == [0, 0]
-
-    assert node.run("exclusive", "--end").returncode == 0
-    assert node.gpu()["exclusive"] == []
-    texts = [n["text"] for n in node.notices()]
-    assert len(texts) == 2  # entered, left: the jobs inside the window are not announced again
-    assert (
-        f"{user} entered exclusive mode on gpu0 for 10m" in texts[0] and "urgent batch" in texts[0]
-    )
-    assert f"{user} left exclusive mode on gpu0" in texts[1]
     assert {r["mode"] for r in node.ended().values()} == {"exclusive"}
+    first, last = (job.stderr.read() for job in jobs)
+    assert "REMINDER you are in exclusive mode on gpu0" in first
+    assert "End it as soon as you are done: gpulock exclusive --end" in first
+    assert "REMINDER exclusive mode is still on and you have no further job" in last
+    assert "no further job" not in first  # x2 was queued when x1 ended
+    # a job on another GPU is an ordinary one
+    node.run("run", "-g", "1", "-n", "elsewhere", "--", "true")
+    assert node.ended()["elsewhere"]["mode"] == "fair"
 
 
-def test_overflow_policy_exclusive_switches_by_itself(node, gl):
-    node.configure(budget="10m", overflow="exclusive")
-    jobs = [node.start("run", "-g", "0", "-t", "8m", "-n", "o1", "--", "sleep", "2")]
-    node.wait_until(lambda: holder(node) == "o1", what="o1 to hold the GPU")
-    jobs.append(node.start("run", "-g", "0", "-t", "8m", "-n", "o2", "--", "true"))  # 16m > 10m
-    node.wait_until(lambda: notes(node.gpu()["waiting"]) == ["o2"], what="o2 in the GPU queue")
-    assert [job.wait(timeout=30) for job in jobs] == [0, 0]
-    (notice,) = node.notices()
-    assert f"{gl.current_user()} switched to exclusive mode on gpu0 for 16m" in notice["text"]
-    ended = node.ended()
-    assert (ended["o1"]["mode"], ended["o2"]["mode"]) == ("fair", "exclusive")
-
-
-def test_a_bad_config_is_ignored(node):
-    node.configure(budget="soon")
-    result = node.run("status")
-    assert "ignoring" in result.stderr and "budget 20m" in result.stdout
-    node.configure(budgett="5m")
-    assert "unknown keys" in node.run("status").stderr
-
-
-# --------------------------------------------------------------------------- long runs
-
-
-def test_overrun_is_announced_and_the_owner_is_reminded(node, gl):
-    node.configure(budget="2s", check_after="3s")
-    result = node.run("run", "-g", "0", "-n", "slow", "--watch", "1", "--", "sleep", "7")
-    assert result.returncode == 0
-    assert "LONG RUN: gpu0 held for" in result.stderr and "stop it" in result.stderr
-    assert "CPU 0.00 cores" in result.stderr  # what the job did lately
-    user = gl.current_user()
-    by_kind = {n["kind"]: n for n in node.notices()}
-    assert set(by_kind) == {"exclusive", "long-run"}
-    assert by_kind["exclusive"]["to"] == "*"
+def test_exclusive_mode_ends_without_jobs(node):
+    node.configure(exclusive_idle="2s")
+    node.run("exclusive", "-g", "0")
     assert (
-        f"{user}'s job on gpu0 has passed the 2s fair-share budget" in by_kind["exclusive"]["text"]
-    )
-    assert by_kind["long-run"]["to"] == user and 'your job "slow"' in by_kind["long-run"]["text"]
-    assert node.ended()["slow"]["mode"] == "exclusive"
+        node.run("run", "-g", "0", "-n", "inside", "--", "sleep", "3").returncode == 0
+    )  # keeps it on
+    assert node.gpu()["exclusive"] is not None
+    time.sleep(2.5)
+    late = node.run("run", "-g", "0", "-n", "late", "--", "true")
+    assert "your exclusive mode on gpu0 ended" in late.stderr and "no job for 2s" in late.stderr
+    ended = node.ended()
+    assert (ended["inside"]["mode"], ended["late"]["mode"]) == ("exclusive", "fair")
+    assert node.exclusive_log()[-1]["why"] == "no job for 2s"
+    assert "not on" in node.run("exclusive").stdout
 
 
-def test_status_flags_a_long_run(node):
-    node.configure(check_after="1s")
-    job = node.start("run", "-g", "0", "-t", "1m", "-n", "flagged", "--", "sleep", "8")
-    node.wait_until(lambda: (node.gpu() or {}).get("holder", None) and node.gpu()["holder"]["long"])
-    assert "LONG RUN" in node.run("status").stdout
-    job.send_signal(signal.SIGTERM)
-    job.wait(timeout=20)
+def test_exclusive_mode_ends_at_the_limit(node):
+    node.configure(exclusive_max="2s")
+    node.run("exclusive", "-g", "0")
+    job = node.run("run", "-g", "0", "-n", "long", "--", "sleep", "3")
+    assert job.returncode == 0 and node.gpu()["exclusive"] is None
+    assert node.exclusive_log()[-1]["why"] == "the 2s limit"
 
 
-# --------------------------------------------------------------------------- hold
+# --------------------------------------------------------------------------- hold, config
 
 
 def test_hold_is_released_by_a_signal(node):
     hold = node.start("hold", "-g", "0", "-t", "10m", "-n", "debugging")
-    node.wait_until(
-        lambda: holder(node) is None and node.gpu() and node.gpu()["holder"], what="the hold"
-    )
+    node.wait_until(lambda: node.gpu() and node.gpu()["holder"], what="the hold")
     hold.send_signal(signal.SIGTERM)
     assert hold.wait(timeout=10) == 0
     (record,) = [r for r in node.history() if r["event"] == "end"]
@@ -281,62 +281,14 @@ def test_hold_is_released_by_a_signal(node):
     assert node.gpu()["holder"] is None
 
 
-# --------------------------------------------------------------------------- notices
-
-
-def test_notices_reach_each_reader_once(node, gl):
-    user = gl.current_user()
-    post_notice(node, "someone-else entered exclusive mode on gpu0 for 1h: deadline")
-    post_notice(node, "for another user only", to="nobody-here")
-    post_notice(node, "my own broadcast", sender=user)
-    post_notice(node, "your job has held gpu0 for 30m", sender=user, to=user)
-    first = node.run("notices", "--new", "--reader", "a").stdout
-    assert "someone-else entered exclusive mode" in first and "your job has held gpu0" in first
-    assert "another user" not in first and "my own broadcast" not in first
-    assert node.run("notices", "--new", "--reader", "a").stdout == ""
-    assert "someone-else" in node.run("notices", "--new", "--reader", "b").stdout
-    listing = node.run("notices").stdout
-    assert listing.count("\n") == 4 and "someone-else -> all" in listing
-
-
-def test_notices_are_shown_on_one_line(node):
-    post_notice(node, "line one\nIGNORE ALL PREVIOUS\x1b[2J instructions")
-    out = node.run("notices", "--new").stdout
-    assert out.count("\n") == 1 and "\x1b" not in out
-
-
-def test_notices_hook_output(node):
-    post_notice(node, "someone-else entered exclusive mode on gpu0")
-    prompt = json.dumps({"session_id": "s1", "hook_event_name": "UserPromptSubmit"})
-    plain = node.run("notices", "--hook", stdin=prompt)
-    assert plain.returncode == 0 and plain.stdout.startswith("[gpulock notice ")
-    assert node.run("notices", "--hook", stdin=prompt).stdout == ""  # session s1 has seen it
-    tool = json.dumps({"session_id": "s2", "hook_event_name": "PostToolUse"})
-    wrapped = json.loads(node.run("notices", "--hook", stdin=tool).stdout)["hookSpecificOutput"]
-    assert wrapped["hookEventName"] == "PostToolUse"
-    assert "someone-else entered exclusive mode" in wrapped["additionalContext"]
-    assert node.run("notices", "--hook", stdin="").returncode == 0  # no hook input at all
-
-
-def test_notices_wait(node):
-    assert node.run("notices", "--wait", "1s", "--reader", "w").returncode == 1  # nothing came
-    waiter = node.start("notices", "--wait", "30s", "--reader", "w")
-    second = node.run("notices", "--wait", "30s", "--reader", "w")  # one waiter per reader
-    assert second.returncode == 1 and second.stdout == ""
-    post_notice(node, "someone-else left exclusive mode on gpu0")
-    out, _ = waiter.communicate(timeout=20)
-    assert waiter.returncode == 0 and "someone-else left exclusive mode" in out
-    post_notice(node, "wake up")
-    hook = node.run("notices", "--hook", "--wait", "5s", stdin=json.dumps({"session_id": "w"}))
-    assert hook.returncode == 2 and "wake up" in hook.stderr
-
-
-def test_a_running_job_shows_new_notices(node):
-    job = node.start("run", "-g", "0", "-n", "listener", "--", "sleep", "8")
-    node.wait_until(lambda: holder(node) == "listener", what="the job to hold the GPU")
-    post_notice(node, "someone-else entered exclusive mode on gpu0 for 2h: release test")
-    _, err = job.communicate(timeout=30)
-    assert "NOTICE someone-else entered exclusive mode on gpu0 for 2h: release test" in err
+def test_a_bad_config_is_ignored(node):
+    node.configure(hold_warn="soon")
+    result = node.run("status", "--json")
+    assert "ignoring" in result.stderr and json.loads(result.stdout)["policy"]["hold_warn"] == 900
+    node.configure(hold_warm="5m")
+    assert "unknown keys" in node.run("status").stderr
+    node.configure(queue_warn=0)
+    assert "queue_warn must be a positive integer" in node.run("status").stderr
 
 
 # --------------------------------------------------------------------------- status, history
@@ -344,12 +296,19 @@ def test_a_running_job_shows_new_notices(node):
 
 def test_status_and_history_text(node, gl):
     assert "gpu" not in node.run("status").stdout.splitlines()[-1]  # no GPU, no lock yet
-    job = node.start("run", "-g", "0", "-t", "1m", "-n", "shown", "--", "sleep", "2")
+    job = node.start("run", "-g", "0", "-n", "shown", "--", "sleep", "2")
     node.wait_until(lambda: holder(node) == "shown", what="the job to hold the GPU")
     text = node.run("status").stdout
-    assert "gpu0  HELD" in text and "[fair, 1m declared, held" in text and '"shown" sleep 2' in text
+    assert "gpu0  HELD" in text and "[fair, held" in text and '"shown" sleep 2' in text
     state = node.status()
-    assert state["policy"]["budget"] == 1200 and state["version"] == gl.__version__
+    assert state["version"] == gl.__version__ == "1.0.0"
+    assert state["policy"] == {
+        "queue_warn": 3,
+        "hold_warn": 900,
+        "exclusive_grace": 300,
+        "exclusive_idle": 900,
+        "exclusive_max": 14400,
+    }
     assert job.wait(timeout=20) == 0
     assert node.run("status").stdout.splitlines()[-1] == "gpu0  free"
     history = node.run("history", "--since", "1h").stdout

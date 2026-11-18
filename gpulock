@@ -4,24 +4,26 @@
 One lock file per GPU, <dir>/gpu<N>.lock, taken with flock(2). It is the same lock as
 `flock <dir>/gpu<N>.lock <command>`, so plain flock users and gpulock users exclude each other.
 
-  gpulock run -g 0 -t 10m -n "what" -- <command ...>   queue for the GPUs, run the command, release
-  gpulock hold -g 0-3 -t 2h -n "what"                  reserve GPUs for interactive work
-  gpulock exclusive -g 0 -t 90m -n "why"               announce a long or urgent batch of jobs
-  gpulock status                                       per GPU: holder, queue, backlog, processes
-  gpulock history [--since 24h]                        past runs: waits, collisions, per user
-  gpulock notices [--new | --wait]                     announcements and reminders
+  gpulock run -g 0 -n "what" -- <command ...>   queue for the GPUs, run the command, release
+  gpulock run -g 0 -q 3 -n "what" -- <command>  the same, with up to 3 of your jobs queued at once
+  gpulock hold -g 0-3 -t 2h -n "what"           reserve GPUs for interactive work
+  gpulock exclusive -g 0 -t 1h -n "why"         turn exclusive mode on (--end turns it off)
+  gpulock status                                per GPU: holder, queue, backlog, processes
+  gpulock history [--since 24h]                 past runs: waits, collisions, per user
 
 Sharing rules (README.md has the details):
 
-  fair mode       The default. The GPU queue is first come, first served. Per GPU, a user has one
-                  job in it at a time, or several when each declares its expected time (-t) and
-                  they add up to no more than the budget (20 minutes). Further jobs wait in the
-                  user's own backlog and join the queue by themselves, in submission order.
-  exclusive mode  For long or urgent work. A job that declares more than the budget is exclusive
-                  by itself; `gpulock exclusive` lifts the budget for a batch of jobs. Either way
-                  every user is told.
-  long runs       A job that holds a GPU for more than 30 minutes makes gpulock remind its owner
-                  to check that it is not stuck.
+  fair mode       The default. The GPU queue is first come, first served, and a user has one job
+                  in it at a time; further jobs wait in the user's own backlog and join the
+                  queue by themselves. `-q N` lets N jobs of the user queue at once, for jobs
+                  that are short. gpulock only reminds: a user with more than 3 jobs queued,
+                  and the owner of a job that holds a GPU for more than 15 minutes.
+  exclusive mode  For urgent work and for series of measurements that must not be interleaved,
+                  agreed with the other users beforehand. Once the running job has ended, the
+                  jobs of the user who turned it on always go first. Jobs of other users keep
+                  their place in the queue, and one at a time is let in whenever that user has
+                  had no job for 5 minutes. It ends with `gpulock exclusive --end`, or by itself
+                  after 15 minutes without a job of that user.
 
 GPU numbers are KFD / HIP_VISIBLE_DEVICES indices. The lock directory is $GPULOCK_DIR, else the
 node's one shared directory under /var/tmp (gpu-locks, or an existing <name>-gpu-locks), else a
@@ -45,15 +47,15 @@ import sys
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 
-__version__ = "3.0.0"
+__version__ = "1.0.0"
 
 KFD_ROOT = os.environ.get("GPULOCK_KFD", "/sys/class/kfd/kfd")  # the override is for tests
 DEFAULT_LOCK_DIR = "/var/tmp/gpu-locks"
 HELD_ENV = "GPULOCK_HELD"  # GPUs an enclosing gpulock holds: a nested run does not lock them again
-TIME_ENV = "GPULOCK_TIME"  # default of `run --time`, for wrappers that cannot pass the option
+QUEUE_ENV = "GPULOCK_QUEUE"  # default of `run --queue`, for wrappers that cannot pass the option
 
 MIN_VRAM = 256 << 20  # a process counts as "on" a GPU from this much VRAM
 EXIT_FOREIGN = 75  # run: the GPUs stayed busy with processes that do not hold the lock
@@ -61,29 +63,23 @@ RECORD_VERSION = 2  # layout of history records; new fields are only ever added
 MAX_RECORD = 3800  # bytes: one O_APPEND write below PIPE_BUF stays whole among writers
 
 COURTESY_SLEEP = 3.0  # let an existing queue lock first when a holder comes straight back
-BACKLOG_POLL = 1.0  # how often a backlog job checks whether it may join the queue
-NOTICE_POLL = 5.0  # how often a waiting or running job looks for new notices
+QUEUE_POLL = 1.0  # how often a job that waits in the backlog or in the queue looks again
+GATE_POLL = 1.0  # how often a job that waits for a GPU lock checks for a new exclusive mode
+ORDER_PATIENCE = 15.0  # a queued job waits this long for an earlier one that does not go on
 HOLD_POLL = 5.0  # how often a holder checks its own hold time
-QUEUE_REMINDER = 600.0  # a waiting job repeats who it waits for this often
-REANNOUNCE = 600.0  # an automatic exclusive window is announced again when it grows this much
-ACTIVITY_SPAN = 60.0  # the CPU use in a long-run reminder covers about this many seconds
-FIRST_READ_SPAN = 3600.0  # `notices --new` of a new reader starts this far back
-MARKER_LIFE = 7 * 86400.0  # a reader's "shown up to here" marker is dropped after this long
-MAX_SHOWN, MAX_SHOWN_CHARS = 20, 8000  # one `notices --new` prints at most this much
-
-# Hook events of Claude Code whose plain standard output is added to the model's context; for
-# the other events the text has to be wrapped in JSON.
-HOOK_PLAIN_EVENTS = ("UserPromptSubmit", "SessionStart")
+CLAIM_POLL = 5.0  # how often a job in exclusive mode checks that its mode is kept alive
+CLAIM_REFRESH = 20.0  # ... and how often it then records that its user has a job
+QUEUE_REMINDER = 600.0  # a job that waits for a GPU lock repeats who it waits for this often
+ADMISSION_TIMEOUT = 5.0  # go on without the admission lock when its holder is stuck this long
+ACTIVITY_SPAN = 60.0  # the CPU use in a long-hold reminder covers about this many seconds
 
 QUEUE_DIR = "queue"
 CONFIG_FILE = "config.json"
 HISTORY_FILE = "history.jsonl"
-NOTICES_FILE = "notices.jsonl"
+EXCLUSIVE_FILE = "exclusive.jsonl"
 
 MODE_FAIR, MODE_EXCLUSIVE = "fair", "exclusive"
 STATE_BACKLOG, STATE_QUEUED, STATE_RUNNING = "backlog", "queued", "running"
-OVERFLOW_BACKLOG, OVERFLOW_EXCLUSIVE = "backlog", "exclusive"
-EVERYONE = "*"
 
 
 class Terminated(Exception):
@@ -96,6 +92,10 @@ class Terminated(Exception):
 
 def raise_terminated(signum, _frame) -> None:
     raise Terminated(signum)
+
+
+class SentBack(Exception):
+    """The exclusive mode of another user began while this job waited for its first GPU lock."""
 
 
 # --------------------------------------------------------------------------- small helpers
@@ -528,10 +528,11 @@ def remove_file(path: str) -> None:
 class Policy:
     """The sharing rules of a node. <lock dir>/config.json can replace the defaults."""
 
-    budget: float = 20 * 60  # fair mode: declared time one user may have queued per GPU
-    check_after: float = 30 * 60  # a hold this long (and each further one) reminds its owner
-    exclusive_max: float = 4 * 3600  # longest window `gpulock exclusive` may announce
-    overflow: str = OVERFLOW_BACKLOG  # jobs over the budget: wait in the backlog | go exclusive
+    queue_warn: int = 3  # remind a user who has more jobs than this in the queue of one GPU
+    hold_warn: float = 15 * 60  # remind the owner when a job has held a GPU this long
+    exclusive_grace: float = 5 * 60  # exclusive mode: others go on after this long without a job
+    exclusive_idle: float = 15 * 60  # exclusive mode ends after this long without a job
+    exclusive_max: float = 4 * 3600  # exclusive mode ends after this long in any case
 
 
 def load_policy(lock_dir: str) -> Policy:
@@ -545,16 +546,14 @@ def load_policy(lock_dir: str) -> Policy:
         return Policy()
     try:
         raw = json.loads(read_text(path))
-        values: dict = {
-            k: to_seconds(raw[k]) for k in ("budget", "check_after", "exclusive_max") if k in raw
-        }
-        if "overflow" in raw:
-            if raw["overflow"] not in (OVERFLOW_BACKLOG, OVERFLOW_EXCLUSIVE):
-                raise ValueError(f"overflow must be {OVERFLOW_BACKLOG!r} or {OVERFLOW_EXCLUSIVE!r}")
-            values["overflow"] = raw["overflow"]
         unknown = sorted(set(raw) - set(asdict(Policy())))
         if unknown:
             raise ValueError(f"unknown keys {unknown}")
+        values: dict = {k: to_seconds(v) for k, v in raw.items() if k != "queue_warn"}
+        if "queue_warn" in raw:
+            if type(raw["queue_warn"]) is not int or raw["queue_warn"] < 1:
+                raise ValueError("queue_warn must be a positive integer")
+            values["queue_warn"] = raw["queue_warn"]
         return Policy(**values)
     except (ValueError, TypeError, AttributeError) as exc:
         say(f"ignoring {path}: {exc}")
@@ -567,11 +566,12 @@ def load_policy(lock_dir: str) -> Policy:
 class Ticket:
     """This process's entry in the shared queue state, <lock dir>/queue/<user>.<pid>.json.
 
-    Tickets are what makes the per-user rules work: every gpulock reads the live tickets of its
-    user to decide whether a new job may join the GPU queue, and `status` reads all of them.
+    A job is in its user's backlog, then in the queue, then running. Tickets are how the
+    gpulock processes of all users see each other's jobs: each of them decides from the live
+    tickets when its own job may go on, and `status` shows them.
     """
 
-    def __init__(self, qdir: str, kind: str, gpus: list[int], note: str, cmd: str, est):
+    def __init__(self, qdir: str, kind: str, gpus: list[int], note: str, cmd: str, slots: int):
         pid = os.getpid()
         user = current_user()
         now = time.time()
@@ -586,9 +586,11 @@ class Ticket:
             "gpus": gpus,
             "note": note or "",
             "cmd": cmd[:200],
-            "est": est,
+            "slots": slots,
             "mode": MODE_FAIR,
             "state": STATE_BACKLOG,
+            "passed": False,  # queued, and gone on to the GPU locks
+            "held_by": None,  # queued, and kept from them by this user's exclusive mode
             "submitted": round(now, 2),
             "ver": __version__,
         }
@@ -618,6 +620,17 @@ class Ticket:
             remove_file(self.path)
 
 
+def valid_ticket(ticket: dict) -> bool:
+    """Tickets come from other users' gpulock, possibly another version: check what we rely on."""
+    return (
+        is_gpu_list(ticket.get("gpus"))
+        and ticket.get("state") in (STATE_BACKLOG, STATE_QUEUED, STATE_RUNNING)
+        and is_number(ticket.get("submitted"))
+        and (ticket.get("admitted") is None or is_number(ticket["admitted"]))
+        and (ticket.get("locked") is None or is_number(ticket["locked"]))
+    )
+
+
 def read_tickets(qdir: str) -> list[dict]:
     """The tickets of all live gpulock processes, in submission order."""
     out = []
@@ -638,132 +651,247 @@ def read_tickets(qdir: str) -> list[dict]:
                 remove_file(path)  # left behind by a job of ours that was killed
             continue
         if valid_ticket(ticket):
+            # A stopped process (Ctrl-Z, SIGSTOP) cannot go on: nobody waits for its turn.
+            ticket["stopped"] = process_stat(ticket["pid"])[:1] in (["T"], ["t"])
             out.append(ticket)
     return sorted(out, key=submission_order)
 
 
-def valid_ticket(ticket: dict) -> bool:
-    """Tickets come from other users' gpulock, possibly another version: check what we rely on."""
-    est = ticket.get("est")
-    return (
-        is_gpu_list(ticket.get("gpus"))
-        and ticket.get("state") in (STATE_BACKLOG, STATE_QUEUED, STATE_RUNNING)
-        and is_number(ticket.get("submitted"))
-        and (est is None or (is_number(est) and est > 0))
-        and (ticket.get("locked") is None or is_number(ticket["locked"]))
-    )
-
-
-def submission_order(ticket) -> tuple:
+def submission_order(ticket: dict) -> tuple:
     return (ticket.get("submitted", 0), ticket.get("pid", 0))
 
 
+def queue_order(ticket: dict) -> tuple:
+    """The order in which queued jobs go on: by the time they joined the queue."""
+    return (ticket.get("admitted") or ticket.get("submitted", 0), ticket.get("pid", 0))
+
+
+_ADMISSION = threading.RLock()
+_admission_depth = 0
+
+
 @contextmanager
-def user_lock(qdir: str, user: str):
-    """Serializes the admission decisions and the window changes of one user."""
-    fd = open_shared(os.path.join(qdir, f"{user}.lock"), os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
+def admission_lock(qdir: str):
+    """Serializes the queue decisions of all users, and the changes of exclusive mode.
+
+    It is held for an instant. Should its holder be stopped at that very moment, the others
+    go on without it after a few seconds rather than hang. Reentrant within the process.
+    """
+    global _admission_depth
+    with _ADMISSION:
+        fd = None
+        if _admission_depth == 0:
+            fd = open_shared(os.path.join(qdir, "admission.lock"), os.O_RDONLY)
+            deadline = time.monotonic() + ADMISSION_TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.02)
+        _admission_depth += 1
+        try:
+            yield
+        finally:
+            _admission_depth -= 1
+            if fd is not None:
+                os.close(fd)
 
 
-def window_path(qdir: str, user: str) -> str:
+# --------------------------------------------------------------------------- exclusive mode
+#
+# A claim is one user's exclusive mode on some GPUs: <lock dir>/queue/<user>.exclusive.
+
+
+def claim_path(qdir: str, user: str) -> str:
     return os.path.join(qdir, f"{user}.exclusive")
 
 
-def read_windows(qdir: str, now: float) -> list[dict]:
-    """The exclusive windows that are active now, of all users."""
+def read_claims(qdir: str) -> list[dict]:
+    """The claims of all users as they are on disk, oldest first; some may have run out."""
     out = []
     for path in glob.glob(os.path.join(qdir, "*.exclusive")):
         loaded = read_owned_json(path)
         if loaded is None:
             continue
-        window, uid = loaded
-        until = window.get("until")
-        if not is_number(until) or not is_gpu_list(window.get("gpus")):
+        claim = loaded[0]
+        planned = claim.get("planned")
+        if (
+            is_gpu_list(claim.get("gpus"))
+            and is_number(claim.get("since"))
+            and is_number(claim.get("last_active"))
+            and (planned is None or is_number(planned))
+        ):
+            out.append(dict(claim, note=one_line(claim.get("note") or "", 200)))
+    return sorted(out, key=lambda c: c["since"])
+
+
+def owner_has_jobs(claim: dict, tickets: list[dict]) -> bool:
+    gpus = set(claim["gpus"])
+    return any(t["user"] == claim["user"] and gpus & set(t["gpus"]) for t in tickets)
+
+
+def claim_end(claim: dict, tickets: list[dict], policy: Policy, now: float) -> tuple | None:
+    """(when, why) an exclusive mode has ended by itself; None while it is on."""
+    limit = claim["since"] + policy.exclusive_max
+    if now >= limit:
+        return limit, f"the {fmt_duration(policy.exclusive_max)} limit"
+    idle_end = claim["last_active"] + policy.exclusive_idle
+    if now >= idle_end and not owner_has_jobs(claim, tickets):
+        return idle_end, f"no job for {fmt_duration(policy.exclusive_idle)}"
+    return None
+
+
+def close_claim(lock_dir: str, qdir: str, claim: dict, when: float, why: str) -> bool:
+    """End our own exclusive mode and record it; False if it was gone or replaced meanwhile."""
+    with admission_lock(qdir):
+        current = next((c for c in read_claims(qdir) if c["user"] == claim["user"]), None)
+        if not current or current["since"] != claim["since"]:
+            return False
+        remove_file(claim_path(qdir, claim["user"]))
+    record = {"t": round(when), "event": "end", "user": claim["user"], "gpus": claim["gpus"]}
+    record.update(since=claim["since"], why=why)
+    append_record(os.path.join(lock_dir, EXCLUSIVE_FILE), record)
+    return True
+
+
+def active_claims(lock_dir: str, qdir: str, tickets: list[dict], policy: Policy, now: float):
+    """The exclusive modes that are on. Ends our own one when it has run out.
+
+    tickets: the live tickets of all users.
+    """
+    out: list[dict] = []
+    taken: set[int] = set()
+    for claim in read_claims(qdir):
+        ended = claim_end(claim, tickets, policy, now)
+        if ended:
+            if claim["user"] == current_user() and close_claim(lock_dir, qdir, claim, *ended):
+                say(
+                    f"your exclusive mode on {gpu_names(claim['gpus'])} ended at "
+                    f"{clock(ended[0], '%H:%M')} ({ended[1]}); you are back in fair mode"
+                )
             continue
-        if until > now:
-            out.append(dict(window, reason=one_line(window.get("reason", ""))))
-        elif uid == os.getuid():
-            remove_file(path)  # our own window has run out
-    return sorted(out, key=lambda w: w["until"])
+        if taken & set(claim["gpus"]):
+            continue  # two on one GPU cannot be turned on; if it happens, the earlier one counts
+        taken |= set(claim["gpus"])
+        out.append(claim)
+    return out
 
 
-def own_window(qdir: str, user: str, now: float) -> dict | None:
-    return next((w for w in read_windows(qdir, now) if w["user"] == user), None)
-
-
-def describe_window(window: dict, now: float) -> str:
-    left = fmt_duration(window["until"] - now)
-    return (
-        f"{window['user']} is in exclusive mode on {gpu_names(window['gpus'])} until "
-        f"{clock(window['until'], '%H:%M')} ({left} left): {window.get('reason', '')}"
-    )
-
-
-# --------------------------------------------------------------------------- notices
-
-
-def post_notice(lock_dir: str, kind: str, text: str, gpus, to: str = EVERYONE) -> None:
-    """Tell other sessions something: every user (to = EVERYONE) or one user."""
-    record = {
-        "t": round(time.time(), 2),
-        "from": current_user(),
-        "pid": os.getpid(),
-        "to": to,
-        "kind": kind,
-        "gpus": sorted(gpus),
-        "text": one_line(text, 600),
-    }
-    append_record(os.path.join(lock_dir, NOTICES_FILE), record)
-
-
-def notice_is_for(record: dict, user: str) -> bool:
-    """A user's sessions show the broadcasts of other users and what is addressed to the user."""
-    if record.get("pid") == os.getpid() and record.get("from") == user:
-        return False  # this process said it on its own stderr already
-    to = record.get("to")
-    return to == user or (to == EVERYONE and record.get("from") != user)
-
-
-class NoticeFeed:
-    """Reads the notices appended to the shared notice file after a given offset."""
-
-    def __init__(self, lock_dir: str, offset: int | None = None):
-        self.path = os.path.join(lock_dir, NOTICES_FILE)
-        self.offset = self.size() if offset is None else offset
-
-    def size(self) -> int:
-        try:
-            return os.stat(self.path).st_size
-        except OSError:
-            return 0
-
-    def poll(self) -> list[dict]:
-        size = self.size()
-        if size < self.offset:  # the file was replaced: start over
-            self.offset = 0
-        if size == self.offset:
-            return []
-        try:
-            with open(self.path, "rb") as f:
-                f.seek(self.offset)
-                data = f.read()
-        except OSError:
-            return []
-        data = data[: data.rfind(b"\n") + 1]  # only whole lines
-        self.offset += len(data)
-        out = []
-        for line in data.decode(errors="replace").splitlines():
+def touch_claim(qdir: str, user: str, now: float) -> None:
+    """Record that the user of an exclusive mode has a job now (called by that user's jobs)."""
+    with admission_lock(qdir):
+        claim = next((c for c in read_claims(qdir) if c["user"] == user), None)
+        if claim and now > claim["last_active"]:
             try:
-                record = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(record, dict) and "text" in record:
-                out.append(dict(record, text=one_line(record["text"], 600)))
-        return out
+                write_json(claim_path(qdir, user), dict(claim, last_active=round(now, 2)))
+            except OSError:
+                pass
+
+
+def describe_claim(claim: dict, now: float) -> str:
+    """'on gpu0 since 14:02 (48m), planned for 1h, 12m over'."""
+    text = (
+        f"on {gpu_names(claim['gpus'])} since {clock(claim['since'], '%H:%M')} "
+        f"({fmt_duration(now - claim['since'])})"
+    )
+    planned = claim.get("planned")
+    if not planned:
+        return text + ", no planned duration"
+    text += f", planned for {fmt_duration(planned)}"
+    over = now - claim["since"] - planned
+    return text + (f", {fmt_duration(over)} OVER" if over >= 60 else "")
+
+
+# --------------------------------------------------------------------------- whose turn it is
+
+
+@dataclass
+class Verdict:
+    """What a waiting job does now."""
+
+    go: bool  # block on the GPU locks
+    state: str  # backlog, or in the queue
+    why: str = ""  # what it waits for: order | slots | exclusive
+    detail: str = ""  # ... as a sentence for its owner
+    mode: str = MODE_FAIR
+    depth: int = 1  # the user's jobs in the queue of one GPU, this one included
+    held_by: str | None = None  # the user whose exclusive mode holds it back
+
+
+def held_back(job: dict, tickets: list[dict], claim: dict, policy: Policy, now: float) -> bool:
+    """Whether another user's exclusive mode keeps a queued job from going on."""
+    owner = claim["user"]
+    if owner_has_jobs(claim, tickets):
+        return True  # the owner's jobs go first
+    if now - claim["last_active"] < policy.exclusive_grace:
+        return True  # the owner may be about to start the next one
+    shared = set(claim["gpus"]) & set(job["gpus"])
+    for t in tickets:
+        if t["user"] != owner and shared & set(t["gpus"]):
+            if t["state"] == STATE_RUNNING or (t["state"] == STATE_QUEUED and t.get("passed")):
+                return True  # one job at a time is let in, and one is on its way
+    return False
+
+
+def judge(
+    job: dict, tickets: list[dict], claims: list[dict], policy: Policy, now: float
+) -> Verdict:
+    """Whether a waiting job joins the queue, and whether it goes on to the GPU locks.
+
+    job: the ticket of the job; tickets: the live tickets of all users without that one;
+    claims: the exclusive modes that are on.
+
+    Fair mode: a user's jobs join the queue in submission order, and as many of them are in
+    it at a time as the job allows (`slots`, by default one). From the queue a job goes
+    straight on to the GPU locks, where the kernel serves the waiters first come, first served.
+    Exclusive mode: the jobs of its user skip the slots. Queued jobs of the other users stay in
+    the queue; one at a time goes on when that user has had no job for a while.
+    """
+    user, gpus = job["user"], set(job["gpus"])
+    near = [t for t in tickets if gpus & set(t["gpus"]) and not t.get("stopped")]
+    own = any(c["user"] == user and gpus <= set(c["gpus"]) for c in claims)
+    mode = MODE_EXCLUSIVE if own else MODE_FAIR
+    depth, my_turn = job.get("depth", 1), queue_order(job)
+    if job["state"] == STATE_BACKLOG:
+        mine = [t for t in near if t["user"] == user]
+        if any(
+            t["state"] == STATE_BACKLOG and submission_order(t) < submission_order(job)
+            for t in mine
+        ):
+            detail = "earlier jobs of yours are in your backlog; this one follows them"
+            return Verdict(False, STATE_BACKLOG, "order", detail, mode)
+        queued = [t for t in mine if t["state"] != STATE_BACKLOG]
+        depth = 1 + max(sum(1 for t in queued if g in t["gpus"]) for g in gpus)
+        if not own and depth > job["slots"]:
+            detail = (
+                f"you already have {depth - 1} job(s) in the queue of {gpu_names(gpus)} (limit "
+                f"{job['slots']}, set with -q): this job waits in your backlog and joins the "
+                "queue by itself"
+            )
+            return Verdict(False, STATE_BACKLOG, "slots", detail, mode)
+        my_turn = (now, job["pid"])
+    for claim in claims:
+        if claim["user"] != user and gpus & set(claim["gpus"]):
+            if held_back(job, tickets, claim, policy, now):
+                note = f": {claim['note']}" if claim["note"] else ""
+                owner = claim["user"]
+                detail = (
+                    f"{owner} is in exclusive mode {describe_claim(claim, now)}{note}. This job "
+                    f"keeps its place in the queue and goes on when {owner} ends the mode or "
+                    f"has had no job for {fmt_duration(policy.exclusive_grace)}"
+                )
+                return Verdict(False, STATE_QUEUED, "exclusive", detail, mode, depth, claim["user"])
+    # Jobs that were held back go on in the order in which they joined the queue.
+    if not own and any(
+        t["state"] == STATE_QUEUED and not t.get("passed") and queue_order(t) < my_turn
+        for t in near
+    ):
+        detail = "an earlier job of the queue goes on first"
+        return Verdict(False, STATE_QUEUED, "order", detail, mode, depth)
+    return Verdict(True, STATE_QUEUED, mode=mode, depth=depth)
 
 
 class Ticker(threading.Thread):
@@ -801,150 +929,6 @@ class Ticker(threading.Thread):
                         task[1]()
                     except Exception as exc:  # noqa: BLE001 -- e.g. a race with an exiting process
                         say(f"{name}: {type(exc).__name__}: {exc}")
-
-
-# --------------------------------------------------------------------------- fair-share admission
-
-
-@dataclass
-class Verdict:
-    """Whether a job may join the GPU queue now."""
-
-    admit: bool
-    mode: str = MODE_FAIR
-    why: str = ""  # the rule that makes the job wait: order | undeclared | budget
-    detail: str = ""
-    via_window: bool = False  # admitted under an exclusive window, which was announced
-    total: float = 0.0  # declared time the user has queued once this job is admitted
-
-
-def charge(ticket: dict, now: float) -> float:
-    """Queue time a declared job counts for: its estimate, or what it has run if that is more."""
-    est = ticket.get("est") or 0
-    locked = ticket.get("locked")
-    return max(est, now - locked) if locked else est
-
-
-def judge(job: dict, others: list[dict], window_gpus: set, policy: Policy, now: float) -> Verdict:
-    """Fair-share admission of a job.
-
-    others: the live tickets of the same user (without the job itself); window_gpus: the GPUs of
-    the user's active exclusive window. Per GPU, a user's jobs join the queue in submission
-    order, one at a time, or several as long as each declares its time and the total stays
-    within the budget. An exclusive window lifts the budget.
-    """
-    gpus = set(job["gpus"])
-    mine = [t for t in others if gpus & set(t["gpus"])]
-    earlier = [
-        t
-        for t in mine
-        if t["state"] == STATE_BACKLOG and submission_order(t) < submission_order(job)
-    ]
-    if earlier:
-        detail = (
-            f"{len(earlier)} earlier job(s) of yours are in your backlog; this one follows them"
-        )
-        return Verdict(False, why="order", detail=detail)
-    admitted = [t for t in mine if t["state"] != STATE_BACKLOG]
-    est = job.get("est")
-    total = max(sum(charge(t, now) for t in admitted if g in t["gpus"]) for g in gpus) + (est or 0)
-    if gpus <= window_gpus:
-        return Verdict(True, MODE_EXCLUSIVE, via_window=True, total=total)
-    if not admitted:
-        long_job = est is not None and est > policy.budget
-        return Verdict(True, MODE_EXCLUSIVE if long_job else MODE_FAIR, total=total)
-    where = gpu_names(gpus)
-    if est is None or any(t.get("est") is None for t in admitted):
-        detail = (
-            f"you already have a job queued or running on {where}, and jobs without a declared "
-            "time (-t) queue one at a time; this one waits in your backlog"
-        )
-        return Verdict(False, why="undeclared", detail=detail)
-    if total <= policy.budget:
-        return Verdict(True, total=total)
-    if policy.overflow == OVERFLOW_EXCLUSIVE:
-        return Verdict(True, MODE_EXCLUSIVE, via_window=True, total=total)
-    detail = (
-        f"with this job you would have {fmt_duration(total)} queued on {where}, over the "
-        f"{fmt_duration(policy.budget)} budget per user; it waits in your backlog"
-    )
-    return Verdict(False, why="budget", detail=detail)
-
-
-def announce_window(lock_dir: str, qdir: str, window: dict, how: str) -> None:
-    """Write our exclusive window and tell every user."""
-    now = time.time()
-    write_json(window_path(qdir, window["user"]), window)
-    text = (
-        f"{window['user']} {how} exclusive mode on {gpu_names(window['gpus'])} for "
-        f"{fmt_duration(round(window['until'] - now))} (until {clock(window['until'], '%H:%M')}): "
-        f"{window['reason']}"
-    )
-    post_notice(lock_dir, "exclusive", text, window["gpus"])
-    say(f"announced to all users: {text}")
-
-
-def auto_window(
-    lock_dir: str, qdir: str, ticket: Ticket, window: dict | None, total: float
-) -> None:
-    """overflow = exclusive: keep an announced window in step with what the user has queued."""
-    now = time.time()
-    if window and not window.get("auto"):
-        return  # the user's own announcement stands
-    gpus = sorted(set(ticket["gpus"]) | set(window["gpus"] if window else []))
-    until = now + total
-    if window and gpus == window["gpus"] and until <= window["until"] + REANNOUNCE:
-        return
-    reason = f"queued jobs add up to {fmt_duration(total)}, over the fair-share budget"
-    new = {
-        "user": ticket["user"],
-        "gpus": gpus,
-        "since": round(now),
-        "auto": True,
-        "reason": reason,
-    }
-    new["until"] = round(max(until, window["until"] if window else 0))
-    announce_window(lock_dir, qdir, new, "extended" if window else "switched to")
-
-
-def admit(ticket: Ticket, lock_dir: str, qdir: str, policy: Policy) -> float:
-    """Wait in the user's backlog until the job may join the GPU queue; returns the time waited."""
-    user, told, t0 = ticket["user"], None, time.time()
-    while True:
-        with user_lock(qdir, user):
-            now = time.time()
-            others = [
-                t for t in read_tickets(qdir) if t["user"] == user and t["pid"] != ticket["pid"]
-            ]
-            window = own_window(qdir, user, now)
-            verdict = judge(
-                ticket.data, others, set(window["gpus"]) if window else set(), policy, now
-            )
-            if verdict.admit:
-                if verdict.via_window and policy.overflow == OVERFLOW_EXCLUSIVE:
-                    auto_window(lock_dir, qdir, ticket, window, verdict.total)
-                ticket.update(
-                    state=STATE_QUEUED,
-                    mode=verdict.mode,
-                    window=verdict.via_window,
-                    admitted=round(now, 2),
-                )
-                break
-        if verdict.why != told:
-            hint = ""
-            if told is None:
-                numbers = ",".join(map(str, ticket["gpus"]))
-                hint = (
-                    " (it joins the GPU queue by itself; for a long or urgent batch: "
-                    f'gpulock exclusive -g {numbers} -t <time> -n "<why>")'
-                )
-            say(f"fair mode: {verdict.detail}{hint}")
-            told = verdict.why
-        time.sleep(BACKLOG_POLL)
-    waited = time.time() - t0
-    if told:
-        say(f"left the backlog after {fmt_duration(waited)}")
-    return waited
 
 
 # --------------------------------------------------------------------------- GPU locks
@@ -993,17 +977,19 @@ def summarize(argv: list[str], width: int = 110) -> str:
 
 
 def ticket_tag(ticket: dict | None, now: float) -> str:
-    """' [fair, 5m00s declared, held 2m10s]' for a job with a ticket; '' for plain flock users."""
+    """' [fair, held 2m10s]' for a job with a ticket; '' for plain flock users."""
     if not ticket:
         return ""
-    est = ticket.get("est")
-    parts = [ticket.get("mode", MODE_FAIR) if ticket.get("state") != STATE_BACKLOG else ""]
-    parts.append(f"{fmt_duration(est)} declared" if est else "no declared time")
+    parts = []
+    if ticket.get("state") != STATE_BACKLOG:
+        parts.append(ticket.get("mode", MODE_FAIR))
     if ticket.get("locked"):
         parts.append(f"held {fmt_duration(now - ticket['locked'])}")
+    elif ticket.get("held_by"):
+        parts.append(f"behind the exclusive mode of {ticket['held_by']}")
     if ticket.get("long"):
-        parts.append("LONG RUN")
-    return " [" + ", ".join(p for p in parts if p) + "]"
+        parts.append("LONG HOLD")
+    return f" [{', '.join(parts)}]" if parts else ""
 
 
 def describe(pid: int, now: float | None = None, ticket: dict | None = None) -> str:
@@ -1018,79 +1004,76 @@ def describe(pid: int, now: float | None = None, ticket: dict | None = None) -> 
     return f"{process_user(pid)} pid {pid}{since}{ticket_tag(ticket, now)}: {what}"
 
 
-def queue_ahead(key: str, tickets: dict[int, dict], now: float) -> str:
-    """What stands before a job that starts to wait now: '; ahead: 3 jobs, about 25m declared'."""
-    entries = flock_table().get(key, [])
-    if not entries:
-        return ""
-    declared, undeclared = 0.0, 0
-    for pid, waiting in entries:
-        ticket = tickets.get(pid)
-        if not ticket or not ticket.get("est"):
-            undeclared += 1
-        elif waiting:
-            declared += ticket["est"]
-        else:
-            declared += max(0.0, ticket["est"] - (now - ticket.get("locked", now)))
-    parts = [f"{len(entries)} job(s)"]
-    if declared:
-        shown = declared if declared < 120 else round(declared / 60) * 60
-        parts.append(f"about {fmt_duration(shown)} declared")
-    if undeclared:
-        parts.append(f"{undeclared} without a declared time")
-    return "; ahead: " + ", ".join(parts)
+def lock_gpu(fd: int, path: str, gpu: int, qdir: str, ticker: Ticker, pause: bool, interruptible):
+    """Take one GPU lock, blocking while it is busy.
+
+    Returns {gpu, user, what, waited} if it was busy, else None. The pause and the blocking
+    wait run inside interruptible(), where a signal handler may end them with an exception.
+    """
+    key = lock_key(path)
+    if pause and any(waiting for _, waiting in flock_table().get(key, [])):
+        # Someone already waits for this GPU: let them lock first, or a holder that comes
+        # straight back for its next run would often win the race against them.
+        with interruptible():
+            time.sleep(COURTESY_SLEEP)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return None
+    except BlockingIOError:
+        pass
+    t0 = time.time()
+    tickets = {t["pid"]: t for t in read_tickets(qdir)}
+    holders = holders_of(key)
+    who = "; ".join(describe(p, t0, tickets.get(p)) for p in holders) or "unknown"
+    holder_user = process_user(holders[0]) if holders else "?"  # the holder may be gone later
+    ahead = len(flock_table().get(key, []))
+    say(
+        f"gpu{gpu} is busy: {who}; {ahead} job(s) ahead -- waiting "
+        "(`gpulock status` shows the queue)"
+    )
+
+    def remind():
+        current = "; ".join(describe(p) for p in holders_of(key)) or "?"
+        say(f"still waiting for gpu{gpu} ({fmt_duration(time.time() - t0)}): {current}")
+
+    ticker.add("queue", QUEUE_REMINDER, remind)
+    try:
+        with interruptible():
+            fcntl.flock(fd, fcntl.LOCK_EX)
+    finally:
+        ticker.cancel("queue")
+    waited = time.time() - t0
+    say(f"gpu{gpu} acquired after {fmt_duration(waited)}")
+    return {"gpu": gpu, "user": holder_user, "what": who[:160], "waited": round(waited)}
 
 
-def acquire(
-    lock_dir: str, qdir: str, gpus: list[int], ticker: Ticker
-) -> tuple[list[int], list[dict]]:
+def acquire(lock_dir: str, qdir: str, gpus: list[int], ticker: Ticker, interruptible):
     """Lock the GPUs in ascending order and block while one is busy.
 
     Ascending order cannot deadlock with anyone else who also goes up. Returns the lock file
-    descriptors and, for each GPU that was busy, {gpu, user, what, waited}.
+    descriptors and what lock_gpu returned for each GPU that was busy. Only the wait for the
+    first lock is interruptible: a job that holds a GPU sees it through.
     """
-    fds, blocked, yielded = [], [], False
-    for gpu in gpus:
-        path = lock_file(lock_dir, gpu)
-        fd = open_lock(path)
-        fds.append(fd)
-        key = lock_key(path)
-        if not yielded and any(waiting for _, waiting in flock_table().get(key, [])):
-            # Someone already queues for this GPU: let them lock first, or a holder that comes
-            # straight back for its next run would often win the race against them.
-            yielded = True
-            time.sleep(COURTESY_SLEEP)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            now = time.time()
-            tickets = {t["pid"]: t for t in read_tickets(qdir)}
-            holders = holders_of(key)
-            who = "; ".join(describe(p, now, tickets.get(p)) for p in holders) or "unknown"
-            # Remembered now: the holder may be gone once we get the lock.
-            holder_user = process_user(holders[0]) if holders else "?"
-            ahead = queue_ahead(key, tickets, now)
-            say(f"gpu{gpu} is busy: {who}{ahead} -- waiting (`gpulock status` shows the queue)")
-
-            def remind(key=key, gpu=gpu, t0=now):
-                current = "; ".join(describe(p) for p in holders_of(key)) or "?"
-                say(f"still waiting for gpu{gpu} ({fmt_duration(time.time() - t0)}): {current}")
-
-            ticker.add("queue", QUEUE_REMINDER, remind)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            finally:
-                ticker.cancel("queue")
-            waited = time.time() - now
-            say(f"gpu{gpu} acquired after {fmt_duration(waited)}")
-            blocked.append(
-                {"gpu": gpu, "user": holder_user, "what": who[:160], "waited": round(waited)}
+    fds: list[int] = []
+    blocked = []
+    try:
+        for gpu in gpus:
+            path = lock_file(lock_dir, gpu)
+            fds.append(open_lock(path))
+            first = len(fds) == 1
+            busy = lock_gpu(
+                fds[-1], path, gpu, qdir, ticker, first, interruptible if first else nullcontext
             )
-        try:
-            # systemd-tmpfiles deletes /var/tmp files that go 30 days without a time stamp change
-            os.utime(fd)
-        except OSError:
-            pass
+            if busy:
+                blocked.append(busy)
+            try:
+                # systemd-tmpfiles deletes /var/tmp files that go 30 days without a new time stamp
+                os.utime(fds[-1])
+            except OSError:
+                pass
+    except BaseException:
+        release(fds)  # also gives back a lock that was granted in the instant of the interrupt
+        raise
     return fds, blocked
 
 
@@ -1168,7 +1151,7 @@ class Watch:
     The processes of the run are the host descendants of the command and the containers that
     its `docker exec <name>` / `docker run --name <name>` command lines address (plus
     --own-container); anything else on the GPUs is an intruder. The samples also record how much
-    CPU time and VRAM the run uses, for the long-run reminder.
+    CPU time and VRAM the run uses, for the long-hold reminder.
     """
 
     def __init__(self, gpus, index, containers: Containers, child_pid: int, own):
@@ -1177,7 +1160,7 @@ class Watch:
         self.pids = {child_pid}
         self.foreign: dict[int, dict] = {}
         self.vram: dict[int, int] = {}  # our processes on the GPUs at the last sample
-        self.cpu = deque()  # (time, {pid: ticks}) samples over about ACTIVITY_SPAN
+        self.cpu: deque = deque()  # (time, {pid: ticks}) samples over about ACTIVITY_SPAN
 
     def is_mine(self, pid: int, container: str) -> bool:
         return pid in self.pids or (container != "host" and container in self.own_containers)
@@ -1234,29 +1217,33 @@ class Watch:
         return "; ".join(parts)
 
 
-class Session:
-    """The place of one `run` or `hold` in the queue, its locks and its records."""
+class Job:
+    """One `run` or `hold`: its way through the queue, its locks and its records."""
 
-    def __init__(self, kind: str, gpus: list[int], note: str, cmd: str, est, ticker: Ticker):
-        self.kind, self.gpus, self.note, self.cmd, self.est = kind, gpus, note or "", cmd, est
+    def __init__(self, kind: str, gpus: list[int], note: str, cmd: str, slots: int, ticker: Ticker):
+        self.kind, self.gpus, self.note, self.cmd = kind, gpus, note or "", cmd
         self.ticker = ticker
         self.lock_dir = find_lock_dir()
         self.qdir = queue_path(self.lock_dir, create=True)
         self.policy = load_policy(self.lock_dir)
         self.user = current_user()
         self.history = os.path.join(self.lock_dir, HISTORY_FILE)
-        self.feed = NoticeFeed(self.lock_dir)
-        self.ticket = Ticket(self.qdir, kind, gpus, self.note, cmd, est)
+        # Before this job counts as a job of ours: end an exclusive mode of ours that ran out.
+        active_claims(self.lock_dir, self.qdir, read_tickets(self.qdir), self.policy, time.time())
+        self.ticket = Ticket(self.qdir, kind, gpus, self.note, cmd, slots)
         self.fds: list[int] = []
         self.record: dict | None = None
         self.ended = False
+        self.armed = False  # in the wait for the first GPU lock, where SentBack may end it
         self.activity = None  # set by `run`: what the command did lately
         self.t_queue = time.time()
         self.t_lock = 0.0
-        self.backlog = 0.0
+        self.backlog = 0.0  # time spent in the user's backlog
+        self.held: dict[str, float] = {}  # time spent behind each user's exclusive mode
         self.next_check = 0.0
+        self.touched = 0.0
 
-    def __enter__(self) -> Session:
+    def __enter__(self) -> Job:
         return self
 
     def __exit__(self, exc_type, exc, _tb) -> None:
@@ -1268,31 +1255,45 @@ class Session:
             else:
                 code = 130 if isinstance(exc, KeyboardInterrupt) else 1
             self.finish(end=round(time.time()), exit=code, ran=0)
-        self.ticker.cancel("hold")
-        self.ticker.cancel("notices")
+        for task in ("hold", "gate", "claim"):
+            self.ticker.cancel(task)
         release(self.fds)
         self.ticket.remove()
+        if self.ticket["mode"] == MODE_EXCLUSIVE:
+            self.leave_exclusive()
 
     @property
-    def label(self) -> str:
-        return self.note or self.cmd[:80] or f"gpulock {self.kind}"
+    def what(self) -> str:
+        return "job" if self.kind == "run" else "hold"
 
-    def show_notices(self) -> None:
-        for record in self.feed.poll():
-            if notice_is_for(record, self.user):
-                say(f"NOTICE {record['text']}")
+    # ------------------------------------------------------------------ the way to the locks
 
     def lock(self) -> None:
-        """Backlog, GPU queue, lock; then the start record and the announcement of a long job."""
-        self.ticker.add("notices", NOTICE_POLL, self.show_notices)
-        now = time.time()
-        for window in read_windows(self.qdir, now):
-            if window["user"] != self.user and set(window["gpus"]) & set(self.gpus):
-                say(f"NOTICE {describe_window(window, now)}")
-        self.backlog = admit(self.ticket, self.lock_dir, self.qdir, self.policy)
-        self.fds, blocked = acquire(self.lock_dir, self.qdir, self.gpus, self.ticker)
+        """Backlog, queue, GPU locks; then the start record."""
+        signal.signal(signal.SIGUSR1, self.on_sent_back)
+        self.ticker.add("gate", GATE_POLL, self.watch_gate)
+        self.ticker.add("claim", CLAIM_POLL, self.keep_claim)
+        while True:
+            self.wait_for_turn()
+            try:
+                self.fds, blocked = acquire(
+                    self.lock_dir, self.qdir, self.gpus, self.ticker, self.interruptible
+                )
+                break
+            except SentBack:
+                self.ticket.update(passed=False)
+        self.ticker.cancel("gate")
         self.t_lock = time.time()
         self.ticket.update(state=STATE_RUNNING, locked=round(self.t_lock, 2))
+        for user, waited in self.held.items():
+            blocked.append(
+                {
+                    "gpu": self.gpus[0],
+                    "user": user,
+                    "what": "exclusive mode",
+                    "waited": round(waited),
+                }
+            )
         pid = os.getpid()
         self.record = {
             "v": RECORD_VERSION,
@@ -1311,65 +1312,161 @@ class Session:
             "lock_wait": round(self.t_lock - self.t_queue),
             "backlog_wait": round(self.backlog),
             "blocked_by": blocked,
-            "est": self.est,
             "mode": self.ticket["mode"],
+            "depth": self.ticket.get("depth", 1),
             "ver": __version__,
         }
         # Written twice: "start" as soon as the GPUs are locked, so that a run which never ends
         # normally (gpulock killed, node hang or reboot) still shows who held which GPUs since
         # when, and "end" with the outcome.
         append_record(self.history, self.record)
-        if self.ticket["mode"] == MODE_EXCLUSIVE and not self.ticket.get("window"):
-            text = (
-                f"{self.user} started a long {self.what} on {gpu_names(self.gpus)}, "
-                f"expected to take {fmt_duration(self.est)} "
-                f"(until about {clock(self.t_lock + self.est, '%H:%M')}): "
-                f"{self.label}"
-            )
-            post_notice(self.lock_dir, "exclusive", text, self.gpus)
-            budget = fmt_duration(self.policy.budget)
-            say(f"exclusive mode (over the {budget} budget); announced to all users")
-        self.next_check = self.t_lock + self.policy.check_after
+        if self.ticket["mode"] == MODE_EXCLUSIVE:
+            self.remind_exclusive()
+        self.next_check = self.t_lock + self.policy.hold_warn
         self.ticker.add("hold", HOLD_POLL, self.check_hold)
 
-    @property
-    def what(self) -> str:
-        return "job" if self.kind == "run" else "hold"
+    def wait_for_turn(self) -> None:
+        """Wait in the backlog and in the queue until the job may block on the GPU locks."""
+        told, t0, behind_since = None, time.time(), None
+        while True:
+            with admission_lock(self.qdir):
+                now = time.time()
+                everyone = read_tickets(self.qdir)
+                claims = active_claims(self.lock_dir, self.qdir, everyone, self.policy, now)
+                others = [t for t in everyone if t["pid"] != self.ticket["pid"]]
+                verdict = judge(self.ticket.data, others, claims, self.policy, now)
+                if verdict.state == STATE_QUEUED and verdict.why == "order":
+                    # An earlier job that never goes on (it hangs) must not hold up the queue.
+                    behind_since = behind_since or now
+                    verdict.go = now - behind_since >= ORDER_PATIENCE
+                else:
+                    behind_since = None
+                joined = self.ticket["state"] == STATE_BACKLOG and verdict.state == STATE_QUEUED
+                changes = {"state": verdict.state, "mode": verdict.mode, "passed": verdict.go}
+                changes["held_by"] = verdict.held_by
+                if joined:
+                    changes.update(admitted=round(now, 2), depth=verdict.depth)
+                if any(self.ticket.get(key) != value for key, value in changes.items()):
+                    self.ticket.update(**changes)
+                if verdict.mode == MODE_EXCLUSIVE and (joined or verdict.go):
+                    touch_claim(self.qdir, self.user, now)
+                    self.touched = now
+            if joined:
+                self.backlog = now - self.t_queue
+                if verdict.mode == MODE_FAIR and verdict.depth > self.policy.queue_warn:
+                    say(
+                        f"REMINDER you now have {verdict.depth} jobs in the queue of "
+                        f"{gpu_names(self.gpus)}, and other users wait behind all of them. Queue "
+                        f"more than {self.policy.queue_warn} at a time only when they are short"
+                    )
+            if verdict.go:
+                break
+            if (verdict.why, verdict.held_by) != told:
+                say(verdict.detail)
+                told = (verdict.why, verdict.held_by)
+            time.sleep(QUEUE_POLL)
+            if verdict.held_by:
+                waited = self.held.get(verdict.held_by, 0.0) + time.time() - now
+                self.held[verdict.held_by] = waited
+        if told:
+            say(f"going on after {fmt_duration(time.time() - t0)}")
+
+    @contextmanager
+    def interruptible(self):
+        """The part of the wait for the first GPU lock that SentBack may end."""
+        self.armed = True
+        try:
+            yield
+        finally:
+            self.armed = False
+
+    def on_sent_back(self, _signum, _frame) -> None:
+        if self.armed:
+            self.armed = False
+            raise SentBack()
+
+    def watch_gate(self) -> None:
+        """While the job waits for its first GPU lock: when the exclusive mode of another user
+        begins, or its user comes back with a job, take the job out of the kernel's queue."""
+        if not self.armed:
+            return
+        now = time.time()
+        everyone = read_tickets(self.qdir)
+        claims = active_claims(self.lock_dir, self.qdir, everyone, self.policy, now)
+        if not any(c["user"] != self.user and set(c["gpus"]) & set(self.gpus) for c in claims):
+            return
+        others = [t for t in everyone if t["pid"] != self.ticket["pid"]]
+        if not judge(self.ticket.data, others, claims, self.policy, now).go and self.armed:
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGUSR1)
+
+    # ------------------------------------------------------------------ exclusive mode, own side
+
+    def own_claim(self) -> dict | None:
+        return next((c for c in read_claims(self.qdir) if c["user"] == self.user), None)
+
+    def keep_claim(self) -> None:
+        """A job in exclusive mode keeps the mode alive while it waits and runs."""
+        now = time.time()
+        if self.ticket["mode"] == MODE_EXCLUSIVE and now - self.touched >= CLAIM_REFRESH:
+            touch_claim(self.qdir, self.user, now)
+            self.touched = now
+
+    def remind_exclusive(self) -> None:
+        claim = self.own_claim()
+        if not claim:
+            return
+        waiting = sum(
+            1
+            for t in read_tickets(self.qdir)
+            if t["user"] != self.user
+            and t["state"] != STATE_RUNNING
+            and set(t["gpus"]) & set(claim["gpus"])
+        )
+        say(
+            f"REMINDER you are in exclusive mode {describe_claim(claim, time.time())}; {waiting} "
+            "job(s) of other users wait. End it as soon as you are done: gpulock exclusive --end"
+        )
+
+    def leave_exclusive(self) -> None:
+        """The last thing a job in exclusive mode does: note the time, and remind its user."""
+        claim = self.own_claim()
+        if not claim:
+            return
+        touch_claim(self.qdir, self.user, time.time())
+        if owner_has_jobs(claim, read_tickets(self.qdir)):
+            return
+        say(
+            "REMINDER exclusive mode is still on and you have no further job queued. Other users "
+            f"go on after {fmt_duration(self.policy.exclusive_grace)} without a job of yours, and "
+            f"the mode ends by itself after {fmt_duration(self.policy.exclusive_idle)}. If you are "
+            "done, end it now: gpulock exclusive --end"
+        )
+
+    # ------------------------------------------------------------------ while it holds the GPUs
 
     def check_hold(self) -> None:
-        """Tell everyone when a fair job outgrows the budget; remind the owner of a long run."""
+        """Remind the owner of a job that holds its GPUs for long."""
         now = time.time()
-        held = now - self.t_lock
-        where = gpu_names(self.gpus)
-        declared = f"declared {fmt_duration(self.est)}" if self.est else "no declared time"
-        if self.ticket["mode"] == MODE_FAIR and held >= self.policy.budget:
-            self.ticket.update(mode=MODE_EXCLUSIVE)
-            text = (
-                f"{self.user}'s {self.what} on {where} has passed the "
-                f"{fmt_duration(self.policy.budget)} fair-share budget ({declared}) "
-                f"and now counts as exclusive: {self.label}"
-            )
-            post_notice(self.lock_dir, "exclusive", text, self.gpus)
-            say(f"over the fair-share budget: now exclusive, announced to all users ({declared})")
-        if self.policy.check_after <= 0 or now < self.next_check:
+        if self.policy.hold_warn <= 0 or now < self.next_check:
             return
         while self.next_check <= now:
-            self.next_check += self.policy.check_after
+            self.next_check += self.policy.hold_warn
         self.ticket.update(long=True)
-        facts = f"{where} held for {fmt_duration(held)} ({declared})"
         activity = self.activity() if self.activity else ""
         if self.kind == "run":
             advice = (
-                "Check now that it still makes progress. If it is stuck, stop it, together with "
-                "any container processes it started, so that the GPU is released."
+                "Check now that it still makes progress, and stop it if it is stuck (together "
+                "with any container processes it started). Others wait for this GPU: keep single "
+                f"runs under {fmt_duration(self.policy.hold_warn)}, or agree on exclusive mode "
+                "for long work"
             )
         else:
-            advice = "Release it (Ctrl-C) as soon as you no longer need the GPU."
-        say(f"LONG RUN: {facts}. {advice}" + (f" Activity: {activity}." if activity else ""))
-        text = f'your {self.what} "{self.label}" (gpulock pid {os.getpid()}): {facts}. {advice}' + (
-            f" Activity: {activity}." if activity else ""
+            advice = "Release it (Ctrl-C) as soon as you no longer need the GPU"
+        say(
+            f"REMINDER long hold: {gpu_names(self.gpus)} held for "
+            f"{fmt_duration(now - self.t_lock)} by this {self.what}. {advice}."
+            + (f" Activity: {activity}." if activity else "")
         )
-        post_notice(self.lock_dir, "long-run", text, self.gpus, to=self.user)
 
     def finish(self, **outcome) -> None:
         """Write the end record."""
@@ -1392,17 +1489,24 @@ def warn_unlocked_devices(command: list[str], gpus: list[int]) -> None:
             )
 
 
+def queue_slots(args) -> int:
+    """How many jobs of the user may be in the queue together with this one."""
+    slots = args.queue
+    if slots is None:
+        text = os.environ.get(QUEUE_ENV, "1")
+        if not text.isdigit():
+            die(f"${QUEUE_ENV} must be a positive integer, not {text!r}")
+        slots = int(text)
+    if slots < 1:
+        die("the number of jobs to queue at once (-q) must be at least 1")
+    return slots
+
+
 def cmd_run(args) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
-        die('nothing to run: gpulock run -g <gpus> -t <time> -n "<what>" -- <command ...>')
-    if args.time is None and os.environ.get(TIME_ENV):
-        try:
-            args.time = to_seconds(os.environ[TIME_ENV])
-        except ValueError as exc:
-            die(f"${TIME_ENV}: {exc}")
-    if args.time is not None and args.time <= 0:
-        die("the expected time (-t) must be positive")
+        die('nothing to run: gpulock run -g <gpus> -n "<what>" -- <command ...>')
+    slots = queue_slots(args)
     index = gpu_index()
     gpus = parse_gpus(args.gpus, len(index))
     held = held_from_env()
@@ -1421,22 +1525,21 @@ def cmd_run(args) -> int:
     try:
         if nested:  # the enclosing gpulock queued, locked and recorded
             return run_command(args, command, gpus, index, held, ticker, None)
-        est = round(args.time) if args.time else None
-        with Session("run", gpus, args.note, " ".join(command), est, ticker) as session:
-            session.lock()
-            return run_command(args, command, gpus, index, held, ticker, session)
+        with Job("run", gpus, args.note, " ".join(command), slots, ticker) as job:
+            job.lock()
+            return run_command(args, command, gpus, index, held, ticker, job)
     finally:
         ticker.halt()
 
 
-def run_command(args, command, gpus, index, held, ticker: Ticker, session: Session | None) -> int:
+def run_command(args, command, gpus, index, held, ticker: Ticker, job: Job | None) -> int:
     """Run the command on GPUs that are locked, watch them, and report."""
     containers = Containers()
-    t_queue = session.t_queue if session else time.time()
-    t_lock = session.t_lock if session else t_queue
-    if session and args.foreign != "ignore":
+    t_queue = job.t_queue if job else time.time()
+    t_lock = job.t_lock if job else t_queue
+    if job and args.foreign != "ignore":
         if not wait_free(gpus, index, containers, args.foreign, args.max_wait_foreign):
-            session.finish(end=round(time.time()), exit=EXIT_FOREIGN, ran=0)
+            job.finish(end=round(time.time()), exit=EXIT_FOREIGN, ran=0)
             return EXIT_FOREIGN
     env = dict(os.environ)
     env[HELD_ENV] = ",".join(map(str, sorted(set(gpus) | held)))
@@ -1444,14 +1547,14 @@ def run_command(args, command, gpus, index, held, ticker: Ticker, session: Sessi
     t_start = time.time()
     waited = f" after {fmt_duration(t_start - t_queue)}" if t_start - t_queue >= 1 else ""
     say(
-        f"{gpu_names(gpus)} locked{'' if session else ' (nested)'}{waited}; "
+        f"{gpu_names(gpus)} locked{'' if job else ' (nested)'}{waited}; "
         f"running: {' '.join(command)[:120]}"
     )
     try:
         child = subprocess.Popen(command, env=env)
     except OSError as exc:
-        if session:
-            session.finish(end=round(time.time()), exit=127, ran=0)
+        if job:
+            job.finish(end=round(time.time()), exit=127, ran=0)
         die(f"cannot run {command[0]}: {exc}", 127)
     # The terminal's Ctrl-C reaches the command itself (same process group): wait for it and
     # keep the lock until it exits. TERM / HUP (timeout, closed session) reach gpulock only:
@@ -1460,8 +1563,8 @@ def run_command(args, command, gpus, index, held, ticker: Ticker, session: Sessi
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda signum, _frame: child.send_signal(signum))
     watch = Watch(gpus, index, containers, child.pid, args.own_container or [])
-    if session:
-        session.activity = watch.activity
+    if job:
+        job.activity = watch.activity
     ticker.add("watch", args.watch, watch.sample)
     code = child.wait()
     ticker.cancel("watch")
@@ -1479,9 +1582,9 @@ def run_command(args, command, gpus, index, held, ticker: Ticker, session: Sessi
         )
     code = code if code >= 0 else 128 - code
     foreign = sorted(watch.foreign.values(), key=lambda r: r["first"])
-    if session:
-        release(session.fds)
-        session.finish(
+    if job:
+        release(job.fds)
+        job.finish(
             end=round(t_end),
             ran=round(t_end - t_start),
             exit=code,
@@ -1493,9 +1596,7 @@ def run_command(args, command, gpus, index, held, ticker: Ticker, session: Sessi
         f"{clock(r['first'])}-{clock(r['last'])} {r['gb']} GB"
         for r in foreign
     )
-    backlog = (
-        f" (backlog {fmt_duration(session.backlog)})" if session and session.backlog >= 1 else ""
-    )
+    backlog = f" (backlog {fmt_duration(job.backlog)})" if job and job.backlog >= 1 else ""
     say(
         f"done: exit {code}, lock wait {fmt_duration(t_lock - t_queue)}{backlog}, "
         f"ran {fmt_duration(t_end - t_start)}; "
@@ -1505,6 +1606,12 @@ def run_command(args, command, gpus, index, held, ticker: Ticker, session: Sessi
             else "no other process on the locked GPUs"
         )
     )
+    if job and job.policy.hold_warn > 0 and t_end - t_lock >= job.policy.hold_warn:
+        say(
+            f"REMINDER this run held {gpu_names(gpus)} for {fmt_duration(t_end - t_lock)}, more "
+            f"than {fmt_duration(job.policy.hold_warn)}: split long work into shorter runs so "
+            "that others get their turn, or agree on exclusive mode for it"
+        )
     return code
 
 
@@ -1520,8 +1627,8 @@ def cmd_hold(args) -> int:
     ticker = Ticker()
     ticker.start()
     try:
-        with Session("hold", gpus, args.note, "", round(args.time), ticker) as session:
-            session.lock()
+        with Job("hold", gpus, args.note, "", 1, ticker) as job:
+            job.lock()
             wait_free(gpus, index, Containers(), "warn", 0)
             say(f"holding {gpu_names(gpus)} for up to {fmt_duration(args.time)}; Ctrl-C releases")
             try:
@@ -1529,9 +1636,9 @@ def cmd_hold(args) -> int:
             except (KeyboardInterrupt, Terminated):
                 pass
             t_end = time.time()
-            release(session.fds)
-            session.finish(end=round(t_end), ran=round(t_end - session.t_lock), exit=0, foreign=[])
-            say(f"released after {fmt_duration(t_end - session.t_lock)}")
+            release(job.fds)
+            job.finish(end=round(t_end), ran=round(t_end - job.t_lock), exit=0, foreign=[])
+            say(f"released after {fmt_duration(t_end - job.t_lock)}")
     finally:
         ticker.halt()
     return 0
@@ -1545,47 +1652,67 @@ def cmd_exclusive(args) -> int:
     qdir = queue_path(lock_dir, create=True)
     policy = load_policy(lock_dir)
     user, now = current_user(), time.time()
+    claims = active_claims(lock_dir, qdir, read_tickets(qdir), policy, now)
+    mine = next((c for c in claims if c["user"] == user), None)
     if args.end:
         if args.gpus or args.time is not None or args.note:
             die("--end takes no other option")
-        with user_lock(qdir, user):
-            window = own_window(qdir, user, now)
-            if not window:
-                say("you have no exclusive window")
-                return 0
-            remove_file(window_path(qdir, user))
-        text = f"{user} left exclusive mode on {gpu_names(window['gpus'])} (back to fair mode)"
-        post_notice(lock_dir, "exclusive-end", text, window["gpus"])
-        say(f"announced to all users: {text}")
+        if not mine or not close_claim(lock_dir, qdir, mine, now, "ended by the user"):
+            say("exclusive mode is not on for you")
+            return 0
+        say(
+            f"exclusive mode on {gpu_names(mine['gpus'])} ended after "
+            f"{fmt_duration(now - mine['since'])}; the queued jobs of other users go on. "
+            "Tell the other users that you are done"
+        )
         return 0
     if not args.gpus:
-        windows = read_windows(qdir, now)
-        for window in windows:
-            print(describe_window(window, now))
-        if not windows:
-            print("no exclusive window is active")
+        if args.time is not None or args.note:
+            die('name the GPUs: gpulock exclusive -g <gpus> [-t <time>] [-n "<why>"]')
+        for claim in claims:
+            note = f": {claim['note']}" if claim["note"] else ""
+            print(f"{claim['user']} is in exclusive mode {describe_claim(claim, now)}{note}")
+        if not claims:
+            print("exclusive mode is not on")
         return 0
-    if args.time is None or not args.note:
-        die('say for how long and why: gpulock exclusive -g <gpus> -t <time> -n "<why>"')
-    if not 0 < args.time <= policy.exclusive_max:
+    if args.time is not None and not 0 < args.time <= policy.exclusive_max:
         die(
-            f"an exclusive window lasts at most {fmt_duration(policy.exclusive_max)}: "
-            "announce a shorter one and renew it when it ends"
+            f"exclusive mode lasts at most {fmt_duration(policy.exclusive_max)}: plan a shorter "
+            "time and turn it on again when it has ended"
         )
     gpus = parse_gpus(args.gpus, len(gpu_index()))
-    window = {
+    claim = {
         "user": user,
         "gpus": gpus,
-        "since": round(now),
-        "until": round(now + args.time),
-        "auto": False,
-        "reason": args.note,
+        "since": round(now, 2),
+        "planned": round(args.time) if args.time else None,
+        "note": one_line(args.note or "", 200),
+        "last_active": round(now, 2),
     }
-    with user_lock(qdir, user):
-        announce_window(lock_dir, qdir, window, "entered")
+    with admission_lock(qdir):
+        claims = active_claims(lock_dir, qdir, read_tickets(qdir), policy, now)
+        mine = next((c for c in claims if c["user"] == user), None)
+        other = next((c for c in claims if c["user"] != user and set(c["gpus"]) & set(gpus)), None)
+        if other:
+            die(
+                f"{other['user']} is in exclusive mode {describe_claim(other, now)}: one user "
+                "at a time. Ask them, or wait until it has ended"
+            )
+        if mine:
+            close_claim(lock_dir, qdir, mine, now, "turned on again")
+        write_json(claim_path(qdir, user), claim)
+    record = {"t": round(now), "event": "start", "user": user, "gpus": gpus}
+    record.update(since=claim["since"], planned=claim["planned"], note=claim["note"])
+    append_record(os.path.join(lock_dir, EXCLUSIVE_FILE), record)
     say(
-        "until then your jobs on these GPUs are not held back by the fair-share budget; "
-        "go back to fair mode early with `gpulock exclusive --end`"
+        f"you are in exclusive mode {describe_claim(claim, now)}. Once the running job has ended, "
+        "your jobs go first; jobs of other users keep their place in the queue, and one at a "
+        f"time is let in whenever you have had no job for {fmt_duration(policy.exclusive_grace)}"
+    )
+    say(
+        "REMINDER tell the other users now, and end it as soon as you are done: gpulock "
+        f"exclusive --end. It ends by itself after {fmt_duration(policy.exclusive_idle)} without "
+        f"a job of yours, and after {fmt_duration(policy.exclusive_max)} in any case"
     )
     return 0
 
@@ -1594,11 +1721,13 @@ def node_state(lock_dir: str) -> dict:
     """Everything `status` shows, as plain data."""
     index, containers, now = gpu_index(), Containers(), time.time()
     qdir = queue_path(lock_dir)
+    policy = load_policy(lock_dir)
     tickets = read_tickets(qdir)
     by_pid = {t["pid"]: t for t in tickets}
-    windows = read_windows(qdir, now)
+    claims = active_claims(lock_dir, qdir, tickets, policy, now)
     table, procs = flock_table(), gpu_processes(index)
     numbers = set(range(len(index))) | {g for t in tickets for g in t["gpus"]}
+    numbers |= {g for c in claims for g in c["gpus"]}
     for name in os.listdir(lock_dir):
         match = re.fullmatch(r"gpu(\d+)\.lock", name)
         if match:
@@ -1613,8 +1742,8 @@ def node_state(lock_dir: str) -> dict:
             "what": summarize(process_argv(pid)),
             "text": describe(pid, now, ticket),
             "mode": ticket.get("mode"),
-            "est": ticket.get("est"),
             "locked": ticket.get("locked"),
+            "held_by": ticket.get("held_by"),
             "long": bool(ticket.get("long")),
             "tracked": bool(ticket),
         }
@@ -1624,13 +1753,13 @@ def node_state(lock_dir: str) -> dict:
         path = lock_file(lock_dir, gpu)
         entries = table.get(lock_key(path), []) if os.path.exists(path) else []
         holders = [job(pid) for pid, waiting in entries if not waiting]
-        waiting = [job(pid) for pid, is_waiting in entries if is_waiting]
-        # Admitted jobs that are about to block on this lock: in the courtesy pause, or still
-        # waiting for a lower-numbered GPU of a multi-GPU job.
+        # The queue: jobs that gpulock keeps back (behind an exclusive mode, or about to block
+        # on this lock), then the waiters on the lock in the kernel's order.
         in_table = {pid for pid, _ in entries}
+        waiting = [job(pid) for pid, is_waiting in entries if is_waiting]
         waiting += [
             job(t["pid"])
-            for t in tickets
+            for t in sorted(tickets, key=queue_order)
             if t["state"] == STATE_QUEUED and gpu in t["gpus"] and t["pid"] not in in_table
         ]
         processes = []
@@ -1655,7 +1784,7 @@ def node_state(lock_dir: str) -> dict:
                     for t in tickets
                     if t["state"] == STATE_BACKLOG and gpu in t["gpus"]
                 ],
-                "exclusive": [w for w in windows if gpu in w["gpus"]],
+                "exclusive": next((c for c in claims if gpu in c["gpus"]), None),
                 "processes": processes,
             }
         )
@@ -1665,7 +1794,7 @@ def node_state(lock_dir: str) -> dict:
         "lock_dir": lock_dir,
         "time": round(now),
         "gpu_count": len(index),
-        "policy": asdict(load_policy(lock_dir)),
+        "policy": asdict(policy),
         "gpus": gpus,
     }
 
@@ -1675,12 +1804,8 @@ def cmd_status(args) -> int:
     if args.json:
         print(json.dumps(state, indent=2))
         return 0
-    policy, now = state["policy"], state["time"]
-    print(
-        f"{state['host']}: {state['gpu_count']} GPUs, locks in {state['lock_dir']}; "
-        f"fair mode budget {fmt_duration(policy['budget'])} per user, "
-        f"long-run check after {fmt_duration(policy['check_after'])}"
-    )
+    now = state["time"]
+    print(f"{state['host']}: {state['gpu_count']} GPUs, locks in {state['lock_dir']}")
     for gpu in state["gpus"]:
         holder = gpu["holder"]
         print(f"gpu{gpu['gpu']}  " + (f"HELD  {holder['text']}" if holder else "free"))
@@ -1688,12 +1813,10 @@ def cmd_status(args) -> int:
             print(f"      waits {job['text']}")
         for job in gpu["backlog"]:
             print(f"      backlog {job['text']}")
-        for window in gpu["exclusive"]:
-            left = fmt_duration(window["until"] - now)
-            until = clock(window["until"], "%H:%M")
-            print(
-                f"      exclusive {window['user']} until {until} ({left} left): {window['reason']}"
-            )
+        claim = gpu["exclusive"]
+        if claim:
+            note = f": {claim['note']}" if claim["note"] else ""
+            print(f"      exclusive mode of {claim['user']} {describe_claim(claim, now)}{note}")
         for proc in gpu["processes"]:
             flag = "" if holder else "   << in use without its lock"
             print(
@@ -1708,6 +1831,35 @@ def still_running(record: dict) -> bool:
     if record.get("host") != host_name():
         return False
     return process_alive(record.get("pid"), record.get("pid_start"))
+
+
+def print_exclusive_history(lock_dir: str, since: float, user: str | None) -> None:
+    """The exclusive modes that were on in the period."""
+    ends, lines = {}, []
+    records = read_records(os.path.join(lock_dir, EXCLUSIVE_FILE))
+    for r in records:
+        if r.get("event") == "end":
+            ends[(r.get("user"), r.get("since"))] = r
+    for r in records:
+        if r.get("event") != "start" or (user and r.get("user") != user):
+            continue
+        end = ends.get((r.get("user"), r.get("since")), {})
+        if end.get("t", time.time()) < since or not is_number(r.get("since")):
+            continue
+        if end:
+            length = fmt_duration(end["t"] - r["since"])
+            until = f"{clock(end['t'], '%m-%d %H:%M')} ({length}, {end.get('why', '?')})"
+        else:
+            until = "still on, or ended without a record"
+        planned = f", planned {fmt_duration(r['planned'])}" if r.get("planned") else ""
+        note = f": {one_line(r['note'], 80)}" if r.get("note") else ""
+        lines.append(
+            f"  {r.get('user', '?'):<10} {gpu_names(r.get('gpus', []))}  "
+            f"{clock(r['since'], '%m-%d %H:%M')} - {until}{planned}{note}"
+        )
+    if lines:
+        print("exclusive mode:")
+        print("\n".join(lines))
 
 
 def cmd_history(args) -> int:
@@ -1735,6 +1887,7 @@ def cmd_history(args) -> int:
     ]
     if not rows:
         print(f"no gpulock runs in the last {fmt_duration(args.since)} ({lock_dir}/{HISTORY_FILE})")
+        print_exclusive_history(lock_dir, since, args.user)
         return 0
     print(
         f"{'locked':<12} {'user':<10} {'gpus':<6} {'mode':<5} {'wait':>7} {'ran':>7} {'exit':>4}"
@@ -1774,12 +1927,11 @@ def cmd_history(args) -> int:
         f"{sum(1 for r in rows if r.get('open') == 'lost')} without an end record"
     )
     print(
-        "per user: runs (exclusive ones), GPU time held, time waited (of it in the own backlog), "
-        "time others waited for them, runs with intruders"
+        "per user: runs (in exclusive mode), GPU time held, time waited (of it in the own "
+        "backlog), time others waited for them, runs with intruders"
     )
-    users = {r.get("user", "?") for r in rows} | {
-        b["user"] for r in rows for b in r.get("blocked_by", [])
-    }
+    users = {r.get("user", "?") for r in rows}
+    users |= {b["user"] for r in rows for b in r.get("blocked_by", [])}
     for user in sorted(users):
         mine = [r for r in rows if r.get("user") == user]
         held = sum(
@@ -1800,108 +1952,7 @@ def cmd_history(args) -> int:
             f"waited {waited:>7} ({backlog})  others waited {fmt_duration(caused):>7}  "
             f"intruded {sum(1 for r in mine if r.get('foreign'))}"
         )
-    return 0
-
-
-def marker_path(qdir: str, user: str, reader: str) -> str:
-    return os.path.join(qdir, f"{user}.seen.{re.sub(r'[^A-Za-z0-9_.-]', '_', reader)[:80]}")
-
-
-def unread_notices(lock_dir: str, user: str, reader: str) -> list[dict]:
-    """The notices for a user that this reader has not shown yet; marks them as shown."""
-    qdir = queue_path(lock_dir, create=True)
-    marker = marker_path(qdir, user, reader)
-    try:
-        offset = int(json.loads(read_text(marker))["offset"])
-        feed, floor = NoticeFeed(lock_dir, offset), 0.0
-    except (ValueError, KeyError, TypeError):
-        feed, floor = NoticeFeed(lock_dir, 0), time.time() - FIRST_READ_SPAN  # a new reader
-    records = [r for r in feed.poll() if notice_is_for(r, user) and r.get("t", 0) >= floor]
-    try:
-        write_json(marker, {"user": user, "offset": feed.offset})
-        for path in glob.glob(os.path.join(qdir, f"{user}.seen.*")):  # readers that are long gone
-            if time.time() - os.stat(path).st_mtime > MARKER_LIFE:
-                remove_file(path)
-    except OSError:
-        pass
-    return records
-
-
-def wait_for_notices(lock_dir: str, user: str, reader: str, max_wait: float) -> list[dict]:
-    """Block until the reader has unread notices, at most max_wait seconds (0: no limit).
-
-    One waiter per reader: a second one returns at once with nothing, so that a hook which
-    starts a waiter after every tool call does not pile them up.
-    """
-    qdir = queue_path(lock_dir, create=True)
-    fd = open_shared(marker_path(qdir, user, reader) + ".lock", os.O_RDONLY)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return []
-        deadline = time.time() + max_wait if max_wait else None
-        while True:
-            records = unread_notices(lock_dir, user, reader)
-            if records or (deadline and time.time() >= deadline):
-                return records
-            time.sleep(2)
-    finally:
-        os.close(fd)
-
-
-def read_hook_input() -> dict:
-    """The JSON that an agent harness passes to a hook on stdin ({} when there is none)."""
-    if sys.stdin is None or sys.stdin.isatty():
-        return {}
-    try:
-        data = json.loads(sys.stdin.read() or "{}")
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def format_notices(records: list[dict]) -> str:
-    lines = [f"[gpulock notice {clock(r.get('t', 0), '%m-%d %H:%M')}] {r['text']}" for r in records]
-    return "\n".join(lines[-MAX_SHOWN:])[-MAX_SHOWN_CHARS:]
-
-
-def cmd_notices(args) -> int:
-    lock_dir = find_lock_dir()
-    user = current_user()
-    if not (args.new or args.hook or args.wait is not None):
-        since = time.time() - args.since
-        path = os.path.join(lock_dir, NOTICES_FILE)
-        records = [r for r in read_records(path) if r.get("t", 0) >= since and "text" in r]
-        for r in records:
-            to = "all" if r.get("to") == EVERYONE else r.get("to", "?")
-            when = clock(r.get("t", 0), "%m-%d %H:%M")
-            print(f"{when}  {r.get('from', '?')} -> {to}: {one_line(r['text'], 600)}")
-        if not records:
-            print(f"no notices in the last {fmt_duration(args.since)}")
-        return 0
-    hook = read_hook_input() if args.hook else {}
-    reader = str(hook.get("session_id") or args.reader)
-    if args.wait is None:
-        records = unread_notices(lock_dir, user, reader)
-    else:
-        records = wait_for_notices(lock_dir, user, reader, args.wait)
-    text = format_notices(records)
-    if not args.hook:
-        if text:
-            print(text, flush=True)
-        return 1 if args.wait is not None and not records else 0
-    if not text:
-        return 0
-    if args.wait is not None:  # a background hook: exit code 2 wakes an idle session with stderr
-        print(text, file=sys.stderr, flush=True)
-        return 2
-    event = hook.get("hook_event_name")
-    if not event or event in HOOK_PLAIN_EVENTS:
-        print(text, flush=True)
-    else:
-        context = {"hookEventName": event, "additionalContext": text}
-        print(json.dumps({"hookSpecificOutput": context}), flush=True)
+    print_exclusive_history(lock_dir, since, args.user)
     return 0
 
 
@@ -1919,13 +1970,13 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("-g", "--gpus", required=True, help="3 | 0,1 | 0-3 | all")
     run.add_argument("-n", "--note", help="what this is (everyone sees it in status and history)")
     run.add_argument(
-        "-t",
-        "--time",
-        type=parse_duration,
-        metavar="DUR",
-        help=f"expected GPU time of the command, e.g. 90s, 10m, 1h30m (default: ${TIME_ENV}). "
-        "Declared jobs may queue together within the fair-share budget; more than the budget "
-        "makes the job exclusive, which is announced to all users",
+        "-q",
+        "--queue",
+        type=int,
+        metavar="N",
+        help="let up to N of your jobs be in the GPU queue at once, this one included "
+        f"(default: ${QUEUE_ENV}, else 1). For jobs that are short: the other users wait "
+        "behind all of them",
     )
     run.add_argument(
         "--foreign",
@@ -1979,15 +2030,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     exclusive = sub.add_parser(
         "exclusive",
-        help="announce a long or urgent batch: lifts the fair-share budget for your jobs",
-        description="Without options: show the active exclusive windows.",
+        help="exclusive mode: your jobs go first until you end it",
+        description="Turn exclusive mode on for the GPUs (-g), or off (--end). Without options: "
+        "show who is in exclusive mode. Agree with the other users before you turn it on.",
     )
-    exclusive.add_argument("-g", "--gpus", help="GPUs the window covers")
+    exclusive.add_argument("-g", "--gpus", help="the GPUs to turn it on for")
     exclusive.add_argument(
-        "-t", "--time", type=parse_duration, metavar="DUR", help="how long it lasts"
+        "-t", "--time", type=parse_duration, metavar="DUR", help="how long you plan to need it"
     )
-    exclusive.add_argument("-n", "--note", help="why (every user is told)")
-    exclusive.add_argument("--end", action="store_true", help="go back to fair mode now")
+    exclusive.add_argument("-n", "--note", help="why (everyone sees it in status)")
+    exclusive.add_argument("--end", action="store_true", help="turn it off")
     exclusive.set_defaults(fn=cmd_exclusive)
 
     status = sub.add_parser("status", help="holder, queue, backlog and processes of every GPU")
@@ -2000,40 +2052,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     history.add_argument("--user")
     history.set_defaults(fn=cmd_history)
-
-    notices = sub.add_parser(
-        "notices",
-        help="announcements (exclusive mode) and reminders (long runs)",
-        description="Without options: every notice of the last 24h.",
-    )
-    notices.add_argument(
-        "--since", type=parse_duration, default=86400, metavar="DUR", help="default 24h"
-    )
-    notices.add_argument(
-        "--new", action="store_true", help="only notices for you that were not shown yet"
-    )
-    notices.add_argument(
-        "--wait",
-        type=parse_duration,
-        nargs="?",
-        const=0,
-        metavar="DUR",
-        help="like --new, but block until there is one (at most DUR; exit 1 when none came)",
-    )
-    notices.add_argument(
-        "--reader",
-        default="default",
-        metavar="NAME",
-        help="who reads: each reader (e.g. one agent session) is shown every notice once",
-    )
-    notices.add_argument(
-        "--hook",
-        action="store_true",
-        help="run as an agent hook (Claude Code): like --new, with the session id from the hook's "
-        "JSON on stdin as the reader and the output in the form the hook event needs; with --wait "
-        "(a background hook): exit 2 with the notices on stderr",
-    )
-    notices.set_defaults(fn=cmd_notices)
     return parser
 
 

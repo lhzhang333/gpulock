@@ -41,7 +41,7 @@ class Node:
         self.env = dict(
             os.environ, GPULOCK_DIR=self.dir, GPULOCK_KFD=os.path.join(self.dir, "no-kfd")
         )
-        for name in ("GPULOCK_HELD", "GPULOCK_TIME", "HIP_VISIBLE_DEVICES"):
+        for name in ("GPULOCK_HELD", "GPULOCK_QUEUE", "HIP_VISIBLE_DEVICES"):
             self.env.pop(name, None)
         self.started = []
 
@@ -98,8 +98,8 @@ class Node:
         """The end records, by note."""
         return {r["note"]: r for r in self.history() if r["event"] == "end"}
 
-    def notices(self):
-        path = os.path.join(self.dir, "notices.jsonl")
+    def exclusive_log(self):
+        path = os.path.join(self.dir, "exclusive.jsonl")
         if not os.path.exists(path):
             return []
         with open(path) as f:
