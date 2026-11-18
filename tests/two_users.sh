@@ -13,7 +13,7 @@ OTHER_UID=${OTHER_UID:-23456} # must not be an account of this node
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 DIR=$(mktemp -d /tmp/gpulock-two-users.XXXXXX)
 chmod 1777 "$DIR"
-export GPULOCK_DIR=$DIR GPULOCK_KFD=$DIR/no-kfd
+export GPULOCK_DIR=$DIR GPULOCK_KFD=$DIR/no-kfd GPULOCK_UPDATE=off
 ME=$(id -un)
 
 cleanup() {
@@ -27,7 +27,7 @@ echo "$ME:x:$(id -u):$(id -g)::/tmp:/bin/sh" >"$DIR/passwd"
 echo '{"exclusive_grace": "4s", "exclusive_idle": "14s"}' >"$DIR/config.json"
 docker run -d --rm --name "$NAME" --pid=host --network none -u "$OTHER_UID:$OTHER_UID" \
     -v "$DIR:$DIR" -v "$REPO:/repo:ro" -v "$DIR/passwd:/etc/passwd:ro" \
-    -e GPULOCK_DIR -e GPULOCK_KFD "$IMAGE" sleep 600 >/dev/null
+    -e GPULOCK_DIR -e GPULOCK_KFD -e GPULOCK_UPDATE "$IMAGE" sleep 600 >/dev/null
 
 mine() { "$REPO/gpulock" "$@"; }
 theirs() { docker exec "$NAME" python3 /repo/gpulock "$@"; }

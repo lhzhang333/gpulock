@@ -28,6 +28,10 @@ Sharing rules (README.md has the details):
 GPU numbers are KFD / HIP_VISIBLE_DEVICES indices. The lock directory is $GPULOCK_DIR, else the
 node's one shared directory under /var/tmp (gpu-locks, or an existing <name>-gpu-locks), else a
 new /var/tmp/gpu-locks. Python 3.8+ standard library only.
+
+Installed as a git clone, gpulock keeps itself up to date: before each run, hold and exclusive
+it asks the clone's upstream for new commits, pulls them and goes on with the new version
+($GPULOCK_UPDATE = notify only says so, off does not ask).
 """
 
 from __future__ import annotations
@@ -50,12 +54,16 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 KFD_ROOT = os.environ.get("GPULOCK_KFD", "/sys/class/kfd/kfd")  # the override is for tests
 DEFAULT_LOCK_DIR = "/var/tmp/gpu-locks"
 HELD_ENV = "GPULOCK_HELD"  # GPUs an enclosing gpulock holds: a nested run does not lock them again
 QUEUE_ENV = "GPULOCK_QUEUE"  # default of `run --queue`, for wrappers that cannot pass the option
+UPDATE_ENV = "GPULOCK_UPDATE"  # what to do about new upstream commits: pull (default), notify, off
+UPDATED_ENV = (
+    "GPULOCK_UPDATED"  # set for the run that goes on after an update: it does not ask again
+)
 
 MIN_VRAM = 256 << 20  # a process counts as "on" a GPU from this much VRAM
 EXIT_FOREIGN = 75  # run: the GPUs stayed busy with processes that do not hold the lock
@@ -72,6 +80,9 @@ CLAIM_REFRESH = 20.0  # ... and how often it then records that its user has a jo
 QUEUE_REMINDER = 600.0  # a job that waits for a GPU lock repeats who it waits for this often
 ADMISSION_TIMEOUT = 5.0  # go on without the admission lock when its holder is stuck this long
 ACTIVITY_SPAN = 60.0  # the CPU use in a long-hold reminder covers about this many seconds
+UPDATE_TIMEOUT = 10.0  # give up asking the upstream for new commits after this long
+PULL_TIMEOUT = 60.0  # ... and pulling them
+UPDATE_BACKOFF = 600.0  # after the upstream could not be reached: do not ask again for this long
 
 QUEUE_DIR = "queue"
 CONFIG_FILE = "config.json"
@@ -1956,6 +1967,115 @@ def cmd_history(args) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- updates
+
+
+def git(repo: str, *args: str, timeout: float = UPDATE_TIMEOUT, env: dict | None = None):
+    """(succeeded, output) of a git command in a clone; a failure gives its last error line."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo, *args], capture_output=True, text=True, timeout=timeout, env=env
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, type(exc).__name__
+    if result.returncode != 0:
+        return False, (result.stderr.strip().splitlines() or ["failed"])[-1]
+    return True, result.stdout.strip()
+
+
+def check_for_update(argv: list[str]) -> None:
+    """Keep the clone that this script lives in up to date with its upstream.
+
+    When the upstream branch has commits that the clone lacks, fast-forward to them, say so, and
+    go on with the new version of the script. Nothing here may stop the job: without a clone,
+    without an upstream, without network access or with local changes, the script runs as it is.
+    """
+    mode = os.environ.get(UPDATE_ENV, "pull")
+    if mode not in ("pull", "notify", "off"):
+        die(f"${UPDATE_ENV} must be pull, notify or off, not {mode!r}")
+    if mode == "off" or os.environ.get(UPDATED_ENV) or os.environ.get(HELD_ENV):
+        return
+    script = os.path.realpath(__file__)
+    repo = os.path.dirname(script)
+    try:
+        if not os.path.exists(os.path.join(repo, ".git")) or os.stat(repo).st_uid != os.getuid():
+            return  # a plain copy; or another user's clone, which that user's runs update
+    except OSError:
+        return
+    found, upstream = git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+    known, local = git(repo, "rev-parse", "HEAD")
+    inside, git_dir = git(repo, "rev-parse", "--absolute-git-dir")
+    if not (found and known and inside) or "/" not in upstream:
+        return  # e.g. a branch of one's own without an upstream
+    remote, branch = upstream.split("/", 1)
+    unreachable = os.path.join(git_dir, "gpulock-update-failed")
+    try:
+        if time.time() - os.stat(unreachable).st_mtime < UPDATE_BACKOFF:
+            return
+    except OSError:
+        pass
+    # Never wait for a password; an ssh command of the user's own choice is left alone.
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    if "GIT_SSH_COMMAND" not in env and not git(repo, "config", "--get", "core.sshCommand")[0]:
+        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o ConnectTimeout=5"
+    listed, heads = git(repo, "ls-remote", "--heads", remote, f"refs/heads/{branch}", env=env)
+    head = heads.split()[0] if listed and heads else ""
+    if not re.fullmatch(r"[0-9a-f]{40,64}", head):
+        try:
+            with open(unreachable, "w"):
+                pass
+        except OSError:
+            pass
+        return
+    if head == local or git(repo, "merge-base", "--is-ancestor", head, "HEAD")[0]:
+        return  # up to date, or ahead of the upstream
+    by_hand = f"git -C {repo} pull"
+    if mode == "notify":
+        say(f"UPDATE AVAILABLE for gpulock {__version__}: {upstream} is at {head[:7]}. {by_hand}")
+        return
+    lock = os.open(os.path.join(git_dir, "gpulock-update.lock"), os.O_RDONLY | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # another run of ours is updating the clone right now
+        clean, changes = git(repo, "status", "--porcelain", "--untracked-files=no")
+        if not clean or changes:
+            say(
+                f"UPDATE AVAILABLE for gpulock {__version__}, not pulled: the clone {repo} has "
+                "local changes. Update it by hand"
+            )
+            return
+        pulled, error = git(
+            repo, "pull", "--ff-only", "--quiet", remote, branch, timeout=PULL_TIMEOUT, env=env
+        )
+        if not pulled:
+            say(
+                f"UPDATE AVAILABLE for gpulock {__version__}, but `git pull --ff-only` failed "
+                f"({error}). Update by hand: {by_hand}"
+            )
+            return
+        new = git(repo, "rev-parse", "HEAD")[1]
+    finally:
+        os.close(lock)
+    if new == local:
+        return
+    span = f"{local[:7]}..{new[:7]}"
+    count = git(repo, "rev-list", "--count", f"{local}..{new}")[1]
+    subject = git(repo, "log", "-1", "--format=%s", new)[1]
+    files = git(repo, "diff", "--name-only", local, new)[1].split()
+    version = re.search(r'^__version__ = "([^"]+)"', read_text(script), re.M)
+    say(
+        f"UPDATED gpulock {__version__} -> {version.group(1) if version else '?'} "
+        f"({span}, {count} commit(s); latest: {subject}). This run uses the new version."
+        + (" SKILL.md changed: read it again." if "SKILL.md" in files else "")
+        + f" What changed: git -C {repo} log --oneline {span}"
+    )
+    os.environ[UPDATED_ENV] = new[:12]
+    sys.stderr.flush()
+    os.execv(sys.executable, [sys.executable, script, *argv])
+
+
 # --------------------------------------------------------------------------- command line
 
 
@@ -2057,6 +2177,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    if args.cmd in ("run", "hold", "exclusive"):
+        check_for_update(sys.argv[1:])
     try:
         return args.fn(args)
     except KeyboardInterrupt:

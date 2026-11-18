@@ -301,7 +301,7 @@ def test_status_and_history_text(node, gl):
     text = node.run("status").stdout
     assert "gpu0  HELD" in text and "[fair, held" in text and '"shown" sleep 2' in text
     state = node.status()
-    assert state["version"] == gl.__version__ == "1.0.0"
+    assert state["version"] == gl.__version__
     assert state["policy"] == {
         "queue_warn": 3,
         "hold_warn": 900,

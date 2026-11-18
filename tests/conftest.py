@@ -41,6 +41,7 @@ class Node:
         self.env = dict(
             os.environ, GPULOCK_DIR=self.dir, GPULOCK_KFD=os.path.join(self.dir, "no-kfd")
         )
+        self.env["GPULOCK_UPDATE"] = "off"  # the checkout under test is not to pull itself
         for name in ("GPULOCK_HELD", "GPULOCK_QUEUE", "HIP_VISIBLE_DEVICES"):
             self.env.pop(name, None)
         self.started = []
