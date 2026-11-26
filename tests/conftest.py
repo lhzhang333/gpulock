@@ -1,5 +1,6 @@
 """Shared fixtures: every test gets its own lock directory and a node without GPUs."""
 
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -46,6 +47,24 @@ class Node:
             self.env.pop(name, None)
         self.started = []
 
+    def fake_gpus(self, count=4):
+        """Let gpulock find `count` GPUs, in a KFD tree of our own (no real GPU is touched)."""
+        kfd = os.path.join(self.dir, "kfd")
+        for number in range(count + 1):  # node 0 is the CPU
+            path = os.path.join(kfd, "topology", "nodes", str(number))
+            os.makedirs(path, exist_ok=True)
+            with open(os.path.join(path, "gpu_id"), "w") as f:
+                f.write(str(1000 + number) if number else "0")
+        os.makedirs(os.path.join(kfd, "proc"), exist_ok=True)
+        self.env["GPULOCK_KFD"] = kfd
+
+    def fake_process(self, gpu, pid=None, gb=1.0):
+        """Pretend that a process (by default the test itself) uses VRAM on a GPU."""
+        path = os.path.join(self.env["GPULOCK_KFD"], "proc", str(pid or os.getpid()))
+        os.makedirs(path, exist_ok=True)
+        with open(os.path.join(path, f"vram_{1001 + gpu}"), "w") as f:
+            f.write(str(int(gb * 2**30)))
+
     def configure(self, **policy):
         with open(os.path.join(self.dir, "config.json"), "w") as f:
             json.dump(policy, f)
@@ -78,6 +97,15 @@ class Node:
 
     def gpu(self, number=0):
         return next((g for g in self.status()["gpus"] if g["gpu"] == number), None)
+
+    def lock(self, *gpus):
+        """Take GPU locks the way a plain `flock` user does; close the descriptors to release."""
+        fds = []
+        for gpu in gpus:
+            fd = os.open(os.path.join(self.dir, f"gpu{gpu}.lock"), os.O_RDONLY | os.O_CREAT, 0o666)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            fds.append(fd)
+        return fds
 
     def wait_until(self, condition, timeout=20, what="condition"):
         deadline = time.time() + timeout

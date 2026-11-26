@@ -4,8 +4,11 @@
 One lock file per GPU, <dir>/gpu<N>.lock, taken with flock(2). It is the same lock as
 `flock <dir>/gpu<N>.lock <command>`, so plain flock users and gpulock users exclude each other.
 
-  gpulock run -g 0 -n "what" -- <command ...>   queue for the GPUs, run the command, release
-  gpulock run -g 0 -q 3 -n "what" -- <command>  the same, with up to 3 of your jobs queued at once
+  gpulock run -n "what" -- <command ...>        gpulock picks a free GPU, runs the command on it
+  gpulock run -g 0 -n "what" -- <command ...>   the same on GPU 0
+  gpulock run -g 0-3 -n "what" -- <command>     a multi-GPU job: it goes first
+  gpulock run -N 2 -n "what" -- <command ...>   any 2 GPUs, the first ones that are free
+  gpulock run -q 3 -n "what" -- <command>       up to 3 of your jobs wait for a GPU at once
   gpulock hold -g 0-3 -t 2h -n "what"           reserve GPUs for interactive work
   gpulock exclusive -g 0 -t 1h -n "why"         turn exclusive mode on (--end turns it off)
   gpulock status                                per GPU: holder, queue, backlog, processes
@@ -13,6 +16,13 @@ One lock file per GPU, <dir>/gpu<N>.lock, taken with flock(2). It is the same lo
 
 Sharing rules (README.md has the details):
 
+  placement       Without -g, gpulock picks the GPU: the job waits in one queue for all GPUs and
+                  takes the first GPU that is free, i.e. nobody holds it, waits for it or uses
+                  it. The command finds it in $HIP_VISIBLE_DEVICES (`docker exec -e
+                  HIP_VISIBLE_DEVICES ...` passes it into a container). With -g the job runs on
+                  those GPUs; with -g and -N it gets N of them.
+  multi-GPU jobs  A job on several GPUs goes first. The jobs that run on its GPUs finish, no
+                  other job starts there until it has started, and the others go on after it.
   fair mode       The default. The GPU queue is first come, first served, and a user has one job
                   in it at a time; further jobs wait in the user's own backlog and join the
                   queue by themselves. `-q N` lets N jobs of the user queue at once, for jobs
@@ -54,7 +64,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 
-__version__ = "1.1.0"
+__version__ = "2.0.0"
 
 KFD_ROOT = os.environ.get("GPULOCK_KFD", "/sys/class/kfd/kfd")  # the override is for tests
 DEFAULT_LOCK_DIR = "/var/tmp/gpu-locks"
@@ -401,6 +411,43 @@ def docker_target(argv: list[str]) -> str | None:
     return rest[i] if i < len(rest) else None
 
 
+def docker_env(argv: list[str], name: str) -> str | None:
+    """How `docker exec` / `docker run` passes an environment variable into the container.
+
+    'inherit' (-e NAME: the value of the docker client's environment), 'set' (-e NAME=value),
+    'file' (an --env-file that may set it), '' (not passed); None for other commands.
+    """
+    if not argv or os.path.basename(argv[0]) != "docker":
+        return None
+    args = argv[1:]
+    if args[:1] == ["container"]:
+        args = args[1:]
+    if not args or args[0] not in ("exec", "run"):
+        return None
+    rest, found, i = args[1:], "", 0
+    while i < len(rest) and rest[i].startswith("-") and rest[i] != "--":
+        option, value = rest[i], None
+        if option in ("-e", "--env", "--env-file"):
+            value = rest[i + 1] if i + 1 < len(rest) else ""
+            i += 2
+        elif option.startswith(("--env=", "--env-file=")):
+            option, value = option.split("=", 1)
+            i += 1
+        elif option.startswith("-e") and not option.startswith("--"):
+            option, value = "-e", option[2:]
+            i += 1
+        else:
+            i += 2 if (option in DOCKER_VALUE_OPTIONS and "=" not in option) else 1
+            continue
+        if option == "--env-file":
+            found = found or "file"
+        elif value == name:
+            found = "inherit"
+        elif value.startswith(name + "="):
+            found = "set"
+    return found
+
+
 # --------------------------------------------------------------------------- shared files
 
 
@@ -580,9 +627,22 @@ class Ticket:
     A job is in its user's backlog, then in the queue, then running. Tickets are how the
     gpulock processes of all users see each other's jobs: each of them decides from the live
     tickets when its own job may go on, and `status` shows them.
+
+    A job that gpulock places has "pool", the GPUs it may get, and "count", how many; its
+    "gpus" stay empty until it is placed. Versions before 2.0 skip such tickets as invalid.
     """
 
-    def __init__(self, qdir: str, kind: str, gpus: list[int], note: str, cmd: str, slots: int):
+    def __init__(
+        self,
+        qdir: str,
+        kind: str,
+        gpus: list[int],
+        note: str,
+        cmd: str,
+        slots: int,
+        count: int,
+        pool: list[int] | None,
+    ):
         pid = os.getpid()
         user = current_user()
         now = time.time()
@@ -595,6 +655,8 @@ class Ticket:
             "pid_start": process_start(pid),
             "kind": kind,
             "gpus": gpus,
+            "count": count,
+            "pool": pool,
             "note": note or "",
             "cmd": cmd[:200],
             "slots": slots,
@@ -602,6 +664,7 @@ class Ticket:
             "state": STATE_BACKLOG,
             "passed": False,  # queued, and gone on to the GPU locks
             "held_by": None,  # queued, and kept from them by this user's exclusive mode
+            "behind": None,  # queued, and kept from them by this multi-GPU job (text)
             "submitted": round(now, 2),
             "ver": __version__,
         }
@@ -633,13 +696,47 @@ class Ticket:
 
 def valid_ticket(ticket: dict) -> bool:
     """Tickets come from other users' gpulock, possibly another version: check what we rely on."""
+    gpus, pool, count = ticket.get("gpus"), ticket.get("pool"), ticket.get("count")
+    if gpus == []:  # a job that gpulock places, not placed yet
+        placement = (
+            is_gpu_list(pool)
+            and type(count) is int
+            and 1 <= count <= len(pool)
+            and ticket.get("state") != STATE_RUNNING
+        )
+    else:
+        placement = (
+            is_gpu_list(gpus)
+            and (count is None or count == len(gpus))
+            and (pool is None or is_gpu_list(pool))
+        )
     return (
-        is_gpu_list(ticket.get("gpus"))
+        placement
         and ticket.get("state") in (STATE_BACKLOG, STATE_QUEUED, STATE_RUNNING)
         and is_number(ticket.get("submitted"))
         and (ticket.get("admitted") is None or is_number(ticket["admitted"]))
         and (ticket.get("locked") is None or is_number(ticket["locked"]))
     )
+
+
+def job_count(ticket: dict) -> int:
+    """How many GPUs a job runs on."""
+    count = ticket.get("count")
+    return count if type(count) is int and count > 0 else len(ticket["gpus"])
+
+
+def is_multi(ticket: dict) -> bool:
+    return job_count(ticket) >= 2
+
+
+def unplaced(ticket: dict) -> bool:
+    """A job that gpulock places and has not placed yet."""
+    return not ticket["gpus"]
+
+
+def reach(ticket: dict) -> set[int]:
+    """The GPUs of a job; for one that is not placed yet, the GPUs it may get."""
+    return set(ticket["gpus"]) or set(ticket.get("pool") or ())
 
 
 def read_tickets(qdir: str) -> list[dict]:
@@ -741,7 +838,7 @@ def read_claims(qdir: str) -> list[dict]:
 
 def owner_has_jobs(claim: dict, tickets: list[dict]) -> bool:
     gpus = set(claim["gpus"])
-    return any(t["user"] == claim["user"] and gpus & set(t["gpus"]) for t in tickets)
+    return any(t["user"] == claim["user"] and gpus & reach(t) for t in tickets)
 
 
 def claim_end(claim: dict, tickets: list[dict], policy: Policy, now: float) -> tuple | None:
@@ -825,21 +922,32 @@ class Verdict:
 
     go: bool  # block on the GPU locks
     state: str  # backlog, or in the queue
-    why: str = ""  # what it waits for: order | slots | exclusive
+    why: str = ""  # what it waits for: order | slots | exclusive | multi | drain | busy
     detail: str = ""  # ... as a sentence for its owner
     mode: str = MODE_FAIR
     depth: int = 1  # the user's jobs in the queue of one GPU, this one included
     held_by: str | None = None  # the user whose exclusive mode holds it back
+    behind: dict | None = None  # the ticket of the multi-GPU job that goes first
+    gpus: list[int] | None = None  # where gpulock places a job that goes on
+
+    @property
+    def blocker(self) -> tuple[str, str] | None:
+        """(user, what) the job waits for, as the history records it."""
+        if self.held_by:
+            return self.held_by, "exclusive mode"
+        if self.behind:
+            return self.behind["user"], "multi-GPU job"
+        return None
 
 
-def held_back(job: dict, tickets: list[dict], claim: dict, policy: Policy, now: float) -> bool:
-    """Whether another user's exclusive mode keeps a queued job from going on."""
+def held_back(gpus: set[int], tickets: list[dict], claim: dict, policy: Policy, now: float) -> bool:
+    """Whether another user's exclusive mode keeps a queued job on these GPUs from going on."""
     owner = claim["user"]
     if owner_has_jobs(claim, tickets):
         return True  # the owner's jobs go first
     if now - claim["last_active"] < policy.exclusive_grace:
         return True  # the owner may be about to start the next one
-    shared = set(claim["gpus"]) & set(job["gpus"])
+    shared = set(claim["gpus"]) & gpus
     for t in tickets:
         if t["user"] != owner and shared & set(t["gpus"]):
             if t["state"] == STATE_RUNNING or (t["state"] == STATE_QUEUED and t.get("passed")):
@@ -847,62 +955,193 @@ def held_back(job: dict, tickets: list[dict], claim: dict, policy: Policy, now: 
     return False
 
 
+def reservations(tickets: list[dict]) -> dict[int, dict]:
+    """{gpu: the multi-GPU job that the GPU is kept for}.
+
+    A multi-GPU job goes first: from when it joins the queue until it holds all its GPUs, no
+    other job goes on to them; earlier multi-GPU jobs first. One that gpulock places keeps all
+    the GPUs it may get until enough of them are free. One that an exclusive mode holds back
+    keeps none.
+    """
+    out: dict[int, dict] = {}
+    for t in sorted(tickets, key=queue_order):
+        if t["state"] != STATE_QUEUED or not is_multi(t) or t.get("stopped") or t.get("held_by"):
+            continue
+        for gpu in sorted(reach(t)):
+            out.setdefault(gpu, t)
+    return out
+
+
+def describe_multi(ticket: dict) -> str:
+    """'the multi-GPU job of bob (pid 4410, gpu0,1,2,3) "e2e"'."""
+    if ticket["gpus"]:
+        where = gpu_names(ticket["gpus"])
+    else:
+        where = f"{job_count(ticket)} of {gpu_names(reach(ticket))}"
+    note = f' "{one_line(ticket["note"], 60)}"' if ticket.get("note") else ""
+    return f"the multi-GPU job of {ticket['user']} (pid {ticket['pid']}, {where}){note}"
+
+
 def judge(
-    job: dict, tickets: list[dict], claims: list[dict], policy: Policy, now: float
+    job: dict,
+    tickets: list[dict],
+    claims: list[dict],
+    policy: Policy,
+    now: float,
+    idle: dict[int, float] | None = None,
 ) -> Verdict:
-    """Whether a waiting job joins the queue, and whether it goes on to the GPU locks.
+    """Whether a waiting job joins the queue, whether it goes on to the GPU locks, and where.
 
     job: the ticket of the job; tickets: the live tickets of all users without that one;
-    claims: the exclusive modes that are on.
+    claims: the exclusive modes that are on; idle: {gpu: when it was last locked} of the GPUs
+    that nobody holds, waits for or uses (only a job that gpulock places needs it).
 
     Fair mode: a user's jobs join the queue in submission order, and as many of them are in
     it at a time as the job allows (`slots`, by default one). From the queue a job goes
     straight on to the GPU locks, where the kernel serves the waiters first come, first served.
-    Exclusive mode: the jobs of its user skip the slots. Queued jobs of the other users stay in
-    the queue; one at a time goes on when that user has had no job for a while.
+    A job that gpulock places waits in one queue for all GPUs instead and takes the first
+    one that is idle, so the jobs that named a GPU go first there.
+    Multi-GPU jobs go first: no other job goes on to their GPUs until they hold them.
+    Exclusive mode: the jobs of its user skip the slots and go before multi-GPU jobs of other
+    users. Queued jobs of the other users stay in the queue; one at a time goes on when that
+    user has had no job for a while.
     """
-    user, gpus = job["user"], set(job["gpus"])
-    near = [t for t in tickets if gpus & set(t["gpus"]) and not t.get("stopped")]
-    own = any(c["user"] == user and gpus <= set(c["gpus"]) for c in claims)
+    user, count, placed = job["user"], job_count(job), bool(job["gpus"])
+    multi = count >= 2
+    want = reach(job)
+    own_claim = next((c for c in claims if c["user"] == user and want & set(c["gpus"])), None)
+    if placed:
+        own = own_claim is not None and want <= set(own_claim["gpus"])
+    else:  # in exclusive mode, gpulock places the jobs of its user on the GPUs of the mode
+        own = own_claim is not None and len(want & set(own_claim["gpus"])) >= count
+        if own:
+            want &= set(own_claim["gpus"])
     mode = MODE_EXCLUSIVE if own else MODE_FAIR
+    live = [t for t in tickets if not t.get("stopped")]
+    near = [t for t in live if want & reach(t)]
     depth, my_turn = job.get("depth", 1), queue_order(job)
     if job["state"] == STATE_BACKLOG:
         mine = [t for t in near if t["user"] == user]
+        # A user's jobs join the queue in submission order: named ones among themselves,
+        # placed ones among themselves, and a multi-GPU job only after earlier multi-GPU jobs.
         if any(
-            t["state"] == STATE_BACKLOG and submission_order(t) < submission_order(job)
+            t["state"] == STATE_BACKLOG
+            and (is_multi(t) if multi else unplaced(t) != placed)
+            and submission_order(t) < submission_order(job)
             for t in mine
         ):
             detail = "earlier jobs of yours are in your backlog; this one follows them"
             return Verdict(False, STATE_BACKLOG, "order", detail, mode)
         queued = [t for t in mine if t["state"] != STATE_BACKLOG]
-        depth = 1 + max(sum(1 for t in queued if g in t["gpus"]) for g in gpus)
+        if multi:  # a user's own jobs on its GPUs do not keep a multi-GPU job back
+            rivals, where = [t for t in queued if is_multi(t)], f"of {gpu_names(want)}"
+        elif placed:
+            rivals, where = [t for t in queued if not unplaced(t)], f"of {gpu_names(want)}"
+        else:
+            rivals, where = [t for t in queued if unplaced(t)], "for a free GPU"
+        depth = 1 + max(sum(1 for t in rivals if gpu in reach(t)) for gpu in want)
         if not own and depth > job["slots"]:
             detail = (
-                f"you already have {depth - 1} job(s) in the queue of {gpu_names(gpus)} (limit "
+                f"you already have {depth - 1} job(s) in the queue {where} (limit "
                 f"{job['slots']}, set with -q): this job waits in your backlog and joins the "
                 "queue by itself"
             )
             return Verdict(False, STATE_BACKLOG, "slots", detail, mode)
         my_turn = (now, job["pid"])
     for claim in claims:
-        if claim["user"] != user and gpus & set(claim["gpus"]):
-            if held_back(job, tickets, claim, policy, now):
-                note = f": {claim['note']}" if claim["note"] else ""
-                owner = claim["user"]
-                detail = (
-                    f"{owner} is in exclusive mode {describe_claim(claim, now)}{note}. This job "
-                    f"keeps its place in the queue and goes on when {owner} ends the mode or "
-                    f"has had no job for {fmt_duration(policy.exclusive_grace)}"
-                )
-                return Verdict(False, STATE_QUEUED, "exclusive", detail, mode, depth, claim["user"])
-    # Jobs that were held back go on in the order in which they joined the queue.
-    if not own and any(
-        t["state"] == STATE_QUEUED and not t.get("passed") and queue_order(t) < my_turn
-        for t in near
-    ):
-        detail = "an earlier job of the queue goes on first"
-        return Verdict(False, STATE_QUEUED, "order", detail, mode, depth)
-    return Verdict(True, STATE_QUEUED, mode=mode, depth=depth)
+        shared = want & set(claim["gpus"])
+        if (
+            claim["user"] == user
+            or not shared
+            or not held_back(shared, tickets, claim, policy, now)
+        ):
+            continue
+        if placed or len(want - shared) < count:
+            note = f": {claim['note']}" if claim["note"] else ""
+            owner = claim["user"]
+            detail = (
+                f"{owner} is in exclusive mode {describe_claim(claim, now)}{note}. This job "
+                f"keeps its place in the queue and goes on when {owner} ends the mode or "
+                f"has had no job for {fmt_duration(policy.exclusive_grace)}"
+            )
+            return Verdict(False, STATE_QUEUED, "exclusive", detail, mode, depth, claim["user"])
+        want -= shared  # gpulock places the job on one of the other GPUs
+    reserved = reservations(live)
+    if own:  # the jobs of an exclusive mode go before the multi-GPU jobs of other users
+        reserved = {g: t for g, t in reserved.items() if t["user"] == user}
+    if multi:  # among multi-GPU jobs, the earlier ones go first
+        reserved = {g: t for g, t in reserved.items() if queue_order(t) < my_turn}
+    kept = sorted(want & set(reserved))
+    if placed:
+        if kept:
+            front = reserved[kept[0]]
+            detail = (
+                f"{describe_multi(front)} goes first: no other job starts on {gpu_names(kept)} "
+                "before it. This job keeps its place in the queue and goes on after it"
+            )
+            return Verdict(False, STATE_QUEUED, "multi", detail, mode, depth, behind=front)
+        if multi:
+            # The single-GPU jobs that already wait for the locks of its GPUs step back first.
+            stepping = sorted(
+                g
+                for t in live
+                if t["state"] == STATE_QUEUED and t.get("passed") and not is_multi(t)
+                for g in want & set(t["gpus"])
+            )
+            if stepping:
+                detail = f"multi-GPU job: the jobs that wait for {gpu_names(stepping)} step back"
+                return Verdict(False, STATE_QUEUED, "drain", detail, mode, depth)
+            return Verdict(True, STATE_QUEUED, mode=mode, depth=depth)
+        # Jobs that were held back go on in the order in which they joined the queue.
+        if not own and any(
+            t["state"] == STATE_QUEUED
+            and not t.get("passed")
+            and not unplaced(t)
+            and queue_order(t) < my_turn
+            for t in near
+        ):
+            detail = "an earlier job of the queue goes on first"
+            return Verdict(False, STATE_QUEUED, "order", detail, mode, depth)
+        return Verdict(True, STATE_QUEUED, mode=mode, depth=depth)
+    # gpulock places the job: on GPUs that nobody holds, uses or waits for. A multi-GPU job
+    # goes before the single-GPU jobs that wait for its GPUs; other jobs leave them alone.
+    free_gpus = set(want) - set(kept)
+    for t in live:
+        if t["state"] == STATE_RUNNING or (t["state"] == STATE_QUEUED and t.get("passed")):
+            free_gpus -= set(t["gpus"])
+        elif t["state"] == STATE_QUEUED and not multi and t.get("held_by") != user:
+            free_gpus -= set(t["gpus"])
+    free = sorted((g for g in free_gpus if g in (idle or {})), key=lambda g: (idle[g], g))
+    ahead = 0
+    if not multi:  # earlier single-GPU jobs that gpulock places take theirs first
+        for t in sorted(live, key=queue_order):
+            if t["state"] == STATE_QUEUED and unplaced(t) and not is_multi(t):
+                if queue_order(t) >= my_turn:
+                    break
+                ahead += 1
+                theirs = [g for g in free if g in reach(t)]
+                if theirs and not t.get("held_by"):
+                    free.remove(theirs[0])
+    if len(free) >= count:
+        return Verdict(True, STATE_QUEUED, mode=mode, depth=depth, gpus=sorted(free[:count]))
+    if multi:
+        detail = (
+            f"multi-GPU job: waits until {count} of {gpu_names(want)} are free. The jobs on them "
+            "finish, and no other job starts there before this one"
+        )
+        return Verdict(False, STATE_QUEUED, "busy", detail, mode, depth)
+    if len(kept) == len(want):
+        front = reserved[kept[0]]
+        detail = (
+            f"{describe_multi(front)} goes first: no other job starts on {gpu_names(kept)} "
+            "before it. This job takes the first GPU that is free after that"
+        )
+        return Verdict(False, STATE_QUEUED, "multi", detail, mode, depth, behind=front)
+    detail = (
+        f"no GPU of {gpu_names(want)} is free: this job takes the first one that is "
+        f"({ahead} job(s) ahead of it)"
+    )
+    return Verdict(False, STATE_QUEUED, "busy", detail, mode, depth)
 
 
 class Ticker(threading.Thread):
@@ -971,6 +1210,24 @@ def holders_of(key: str) -> list[int]:
     return [pid for pid, waiting in flock_table().get(key, []) if not waiting]
 
 
+def idle_gpus(lock_dir: str, gpus, index: dict[int, int]) -> dict[int, float]:
+    """{gpu: when it was last locked} of the GPUs that nobody holds, waits for or uses."""
+    table = flock_table()
+    procs = gpu_processes(index) if index else {}
+    out = {}
+    for gpu in gpus:
+        if procs.get(gpu):
+            continue  # a process without the lock, or one that a run left behind
+        try:
+            st = os.stat(lock_file(lock_dir, gpu))
+        except OSError:
+            out[gpu] = 0.0  # never locked
+            continue
+        if not table.get(f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"):
+            out[gpu] = st.st_mtime  # acquire() touches the lock file
+    return out
+
+
 def summarize(argv: list[str], width: int = 110) -> str:
     """A gpulock command line as its note and command; a `flock <file> ...` chain as its command."""
     if "gpulock" in [os.path.basename(x) for x in argv[:2]]:
@@ -994,10 +1251,17 @@ def ticket_tag(ticket: dict | None, now: float) -> str:
     parts = []
     if ticket.get("state") != STATE_BACKLOG:
         parts.append(ticket.get("mode", MODE_FAIR))
+    if ticket.get("pool") is not None:
+        count = ticket.get("count") or 1
+        parts.append("placed by gpulock" if ticket.get("gpus") else f"any {count} GPU(s)")
     if ticket.get("locked"):
         parts.append(f"held {fmt_duration(now - ticket['locked'])}")
     elif ticket.get("held_by"):
         parts.append(f"behind the exclusive mode of {ticket['held_by']}")
+    elif ticket.get("behind"):
+        parts.append(f"behind {ticket['behind']}")
+    elif ticket.get("state") == STATE_QUEUED and valid_ticket(ticket) and is_multi(ticket):
+        parts.append("multi-GPU, goes first")
     if ticket.get("long"):
         parts.append("LONG HOLD")
     return f" [{', '.join(parts)}]" if parts else ""
@@ -1231,8 +1495,23 @@ class Watch:
 class Job:
     """One `run` or `hold`: its way through the queue, its locks and its records."""
 
-    def __init__(self, kind: str, gpus: list[int], note: str, cmd: str, slots: int, ticker: Ticker):
-        self.kind, self.gpus, self.note, self.cmd = kind, gpus, note or "", cmd
+    def __init__(
+        self,
+        kind: str,
+        gpus: list[int],
+        note: str,
+        cmd: str,
+        slots: int,
+        ticker: Ticker,
+        count: int | None = None,
+        pool: list[int] | None = None,
+        index: dict[int, int] | None = None,
+    ):
+        """gpus: the GPUs the job names; [] for gpulock to place it on `count` GPUs of `pool`."""
+        self.kind, self.gpus, self.note, self.cmd = kind, list(gpus), note or "", cmd
+        self.count = count or len(gpus)
+        self.pool = pool  # None: the job named its GPUs
+        self.index = index or {}
         self.ticker = ticker
         self.lock_dir = find_lock_dir()
         self.qdir = queue_path(self.lock_dir, create=True)
@@ -1241,7 +1520,7 @@ class Job:
         self.history = os.path.join(self.lock_dir, HISTORY_FILE)
         # Before this job counts as a job of ours: end an exclusive mode of ours that ran out.
         active_claims(self.lock_dir, self.qdir, read_tickets(self.qdir), self.policy, time.time())
-        self.ticket = Ticket(self.qdir, kind, gpus, self.note, cmd, slots)
+        self.ticket = Ticket(self.qdir, kind, self.gpus, self.note, cmd, slots, self.count, pool)
         self.fds: list[int] = []
         self.record: dict | None = None
         self.ended = False
@@ -1250,7 +1529,8 @@ class Job:
         self.t_queue = time.time()
         self.t_lock = 0.0
         self.backlog = 0.0  # time spent in the user's backlog
-        self.held: dict[str, float] = {}  # time spent behind each user's exclusive mode
+        # time spent behind each user's exclusive mode or multi-GPU jobs: {(user, what): s}
+        self.held: dict[tuple[str, str], float] = {}
         self.next_check = 0.0
         self.touched = 0.0
 
@@ -1292,18 +1572,17 @@ class Job:
                 )
                 break
             except SentBack:
-                self.ticket.update(passed=False)
+                if self.pool is not None:  # back into the queue for any GPU
+                    self.gpus = []
+                    self.ticket.update(passed=False, gpus=[])
+                else:
+                    self.ticket.update(passed=False)
         self.ticker.cancel("gate")
         self.t_lock = time.time()
         self.ticket.update(state=STATE_RUNNING, locked=round(self.t_lock, 2))
-        for user, waited in self.held.items():
+        for (user, what), waited in self.held.items():
             blocked.append(
-                {
-                    "gpu": self.gpus[0],
-                    "user": user,
-                    "what": "exclusive mode",
-                    "waited": round(waited),
-                }
+                {"gpu": self.gpus[0], "user": user, "what": what, "waited": round(waited)}
             )
         pid = os.getpid()
         self.record = {
@@ -1316,6 +1595,7 @@ class Job:
             "pid": pid,
             "pid_start": self.ticket["pid_start"],
             "gpus": self.gpus,
+            "auto": self.pool is not None,
             "note": self.note,
             "cmd": self.cmd[:300],
             "queued": round(self.t_queue),
@@ -1340,14 +1620,18 @@ class Job:
         """Wait in the backlog and in the queue until the job may block on the GPU locks."""
         told, t0, behind_since = None, time.time(), None
         while True:
+            # Which GPUs are idle, for a job that gpulock places (read before the admission
+            # lock, which is held for an instant only; tickets that change meanwhile count).
+            idle = idle_gpus(self.lock_dir, self.pool, self.index) if not self.gpus else None
             with admission_lock(self.qdir):
                 now = time.time()
                 everyone = read_tickets(self.qdir)
                 claims = active_claims(self.lock_dir, self.qdir, everyone, self.policy, now)
                 others = [t for t in everyone if t["pid"] != self.ticket["pid"]]
-                verdict = judge(self.ticket.data, others, claims, self.policy, now)
-                if verdict.state == STATE_QUEUED and verdict.why == "order":
-                    # An earlier job that never goes on (it hangs) must not hold up the queue.
+                verdict = judge(self.ticket.data, others, claims, self.policy, now, idle)
+                if verdict.state == STATE_QUEUED and verdict.why in ("order", "drain"):
+                    # An earlier job that never goes on (it hangs), or one that waits for a GPU
+                    # lock and does not step back (an older gpulock), must not hold up the queue.
                     behind_since = behind_since or now
                     verdict.go = now - behind_since >= ORDER_PATIENCE
                 else:
@@ -1355,6 +1639,12 @@ class Job:
                 joined = self.ticket["state"] == STATE_BACKLOG and verdict.state == STATE_QUEUED
                 changes = {"state": verdict.state, "mode": verdict.mode, "passed": verdict.go}
                 changes["held_by"] = verdict.held_by
+                front = verdict.behind
+                changes["behind"] = (
+                    f"the multi-GPU job of {front['user']} (pid {front['pid']})" if front else None
+                )
+                if verdict.go and verdict.gpus:
+                    changes["gpus"] = self.gpus = verdict.gpus
                 if joined:
                     changes.update(admitted=round(now, 2), depth=verdict.depth)
                 if any(self.ticket.get(key) != value for key, value in changes.items()):
@@ -1365,22 +1655,25 @@ class Job:
             if joined:
                 self.backlog = now - self.t_queue
                 if verdict.mode == MODE_FAIR and verdict.depth > self.policy.queue_warn:
+                    where = "for a free GPU" if self.pool else f"of {gpu_names(self.gpus)}"
                     say(
-                        f"REMINDER you now have {verdict.depth} jobs in the queue of "
-                        f"{gpu_names(self.gpus)}, and other users wait behind all of them. Queue "
-                        f"more than {self.policy.queue_warn} at a time only when they are short"
+                        f"REMINDER you now have {verdict.depth} jobs in the queue {where}, and "
+                        "other users wait behind all of them. Queue more than "
+                        f"{self.policy.queue_warn} at a time only when they are short"
                     )
             if verdict.go:
                 break
-            if (verdict.why, verdict.held_by) != told:
+            key = (verdict.why, verdict.held_by, front and front["pid"])
+            if key != told:
                 say(verdict.detail)
-                told = (verdict.why, verdict.held_by)
+                told = key
             time.sleep(QUEUE_POLL)
-            if verdict.held_by:
-                waited = self.held.get(verdict.held_by, 0.0) + time.time() - now
-                self.held[verdict.held_by] = waited
+            if verdict.blocker:
+                self.held[verdict.blocker] = self.held.get(verdict.blocker, 0.0) + time.time() - now
         if told:
             say(f"going on after {fmt_duration(time.time() - t0)}")
+        if self.pool is not None:
+            say(f"gpulock placed this {self.what} on {gpu_names(self.gpus)}")
 
     @contextmanager
     def interruptible(self):
@@ -1398,16 +1691,21 @@ class Job:
 
     def watch_gate(self) -> None:
         """While the job waits for its first GPU lock: when the exclusive mode of another user
-        begins, or its user comes back with a job, take the job out of the kernel's queue."""
+        begins, or its user comes back with a job, or a multi-GPU job that goes first comes, take
+        the job out of the kernel's queue."""
         if not self.armed:
             return
         now = time.time()
         everyone = read_tickets(self.qdir)
         claims = active_claims(self.lock_dir, self.qdir, everyone, self.policy, now)
-        if not any(c["user"] != self.user and set(c["gpus"]) & set(self.gpus) for c in claims):
-            return
         others = [t for t in everyone if t["pid"] != self.ticket["pid"]]
-        if not judge(self.ticket.data, others, claims, self.policy, now).go and self.armed:
+        mine = set(self.gpus)
+        if not any(c["user"] != self.user and set(c["gpus"]) & mine for c in claims) and not (
+            mine & set(reservations(others))
+        ):
+            return
+        verdict = judge(self.ticket.data, others, claims, self.policy, now)
+        if not verdict.go and verdict.why in ("exclusive", "multi") and self.armed:
             signal.pthread_kill(threading.main_thread().ident, signal.SIGUSR1)
 
     # ------------------------------------------------------------------ exclusive mode, own side
@@ -1431,7 +1729,7 @@ class Job:
             for t in read_tickets(self.qdir)
             if t["user"] != self.user
             and t["state"] != STATE_RUNNING
-            and set(t["gpus"]) & set(claim["gpus"])
+            and reach(t) & set(claim["gpus"])
         )
         say(
             f"REMINDER you are in exclusive mode {describe_claim(claim, time.time())}; {waiting} "
@@ -1500,6 +1798,56 @@ def warn_unlocked_devices(command: list[str], gpus: list[int]) -> None:
             )
 
 
+def check_placed_command(command: list[str]) -> None:
+    """A job that gpulock places must take its GPUs from $HIP_VISIBLE_DEVICES."""
+    for name in ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        if os.environ.get(name):
+            die(
+                f"${name} is set ({os.environ[name]}): it selects GPUs on top of the ones "
+                "gpulock picks. Unset it, or name the GPUs (-g)"
+            )
+    fixed = re.search(r"\b((?:HIP|CUDA|ROCR)_VISIBLE_DEVICES=\d[0-9,]*)", " ".join(command))
+    if fixed:
+        die(
+            f"the command sets {fixed.group(1)}, but without -g gpulock picks the GPUs: name "
+            "them (-g), or let the command take them from $HIP_VISIBLE_DEVICES"
+        )
+    if docker_env(command, "HIP_VISIBLE_DEVICES") == "":
+        die(
+            "without -g gpulock picks the GPUs and sets $HIP_VISIBLE_DEVICES, but this docker "
+            "command does not pass it into the container: add `-e HIP_VISIBLE_DEVICES` (without "
+            "a value) to it, or name the GPUs (-g)"
+        )
+
+
+def requested_gpus(args, count: int) -> tuple[list[int], int, list[int] | None]:
+    """(named GPUs, how many GPUs, the GPUs gpulock picks from) for -g and -N.
+
+    -g alone names the GPUs. -N alone lets gpulock pick N of all GPUs, -g with -N N of those;
+    neither lets it pick one. When there is nothing to pick, the GPUs count as named.
+    """
+    number = args.num_gpus
+    if number is not None and number < 1:
+        die("the number of GPUs (-N) must be at least 1")
+    if args.gpus is None:
+        if not count:
+            die(
+                f"no GPUs found under {KFD_ROOT}: name the GPUs (-g 0), or the ones gpulock "
+                "may pick from (-g 0-3 -N 1)"
+            )
+        pool = list(range(count))
+    else:
+        pool = parse_gpus(args.gpus, count)
+        if number is None:
+            return pool, len(pool), None
+    number = number or 1
+    if number > len(pool):
+        die(f"-N {number}: there are only {len(pool)} GPUs to pick from ({gpu_names(pool)})")
+    if number == len(pool):
+        return pool, number, None
+    return [], number, pool
+
+
 def queue_slots(args) -> int:
     """How many jobs of the user may be in the queue together with this one."""
     slots = args.queue
@@ -1519,8 +1867,16 @@ def cmd_run(args) -> int:
         die('nothing to run: gpulock run -g <gpus> -n "<what>" -- <command ...>')
     slots = queue_slots(args)
     index = gpu_index()
-    gpus = parse_gpus(args.gpus, len(index))
+    gpus, count, pool = requested_gpus(args, len(index))
     held = held_from_env()
+    if pool is not None and held:
+        # Inside a gpulock: run on the GPUs it holds, when they are what this job asks for.
+        if count != len(held) or not held <= set(pool):
+            die(
+                f"inside a gpulock that holds {gpu_names(held)} ({HELD_ENV}): name the GPUs of "
+                "this run (-g)"
+            )
+        gpus, pool = sorted(held), None
     nested = bool(held) and set(gpus) <= held
     if held and not nested:
         die(
@@ -1528,7 +1884,10 @@ def cmd_run(args) -> int:
             f"({HELD_ENV}={sorted(held)}): taking more GPUs while holding some can deadlock; "
             "lock all of them in the outer gpulock"
         )
-    warn_unlocked_devices(command, gpus)
+    if pool is None:
+        warn_unlocked_devices(command, gpus)
+    else:
+        check_placed_command(command)
     for sig in (signal.SIGTERM, signal.SIGHUP):  # while waiting: leave the queue cleanly
         signal.signal(sig, raise_terminated)
     ticker = Ticker()
@@ -1536,9 +1895,10 @@ def cmd_run(args) -> int:
     try:
         if nested:  # the enclosing gpulock queued, locked and recorded
             return run_command(args, command, gpus, index, held, ticker, None)
-        with Job("run", gpus, args.note, " ".join(command), slots, ticker) as job:
+        cmd = " ".join(command)
+        with Job("run", gpus, args.note, cmd, slots, ticker, count, pool, index) as job:
             job.lock()
-            return run_command(args, command, gpus, index, held, ticker, job)
+            return run_command(args, command, job.gpus, index, held, ticker, job)
     finally:
         ticker.halt()
 
@@ -1554,12 +1914,18 @@ def run_command(args, command, gpus, index, held, ticker: Ticker, job: Job | Non
             return EXIT_FOREIGN
     env = dict(os.environ)
     env[HELD_ENV] = ",".join(map(str, sorted(set(gpus) | held)))
-    env.setdefault("HIP_VISIBLE_DEVICES", ",".join(map(str, gpus)))
+    visible = ",".join(map(str, gpus))
+    placed = bool(job and job.pool is not None)
+    if placed:  # gpulock picked the GPUs, whatever the environment said
+        env["HIP_VISIBLE_DEVICES"] = visible
+    else:
+        env.setdefault("HIP_VISIBLE_DEVICES", visible)
     t_start = time.time()
     waited = f" after {fmt_duration(t_start - t_queue)}" if t_start - t_queue >= 1 else ""
     say(
-        f"{gpu_names(gpus)} locked{'' if job else ' (nested)'}{waited}; "
-        f"running: {' '.join(command)[:120]}"
+        f"{gpu_names(gpus)} locked{'' if job else ' (nested)'}{waited}"
+        + (f", HIP_VISIBLE_DEVICES={visible}" if placed else "")
+        + f"; running: {' '.join(command)[:120]}"
     )
     try:
         child = subprocess.Popen(command, env=env)
@@ -1628,9 +1994,9 @@ def run_command(args, command, gpus, index, held, ticker: Ticker, job: Job | Non
 
 def cmd_hold(args) -> int:
     index = gpu_index()
-    gpus = parse_gpus(args.gpus, len(index))
     if held_from_env():
         die(f"already inside a gpulock ({HELD_ENV}={os.environ[HELD_ENV]})")
+    gpus, count, pool = requested_gpus(args, len(index))
     if args.time <= 0:
         die("the hold time (-t) must be positive")
     for sig in (signal.SIGTERM, signal.SIGHUP):  # a kill / closed session releases like Ctrl-C
@@ -1638,10 +2004,14 @@ def cmd_hold(args) -> int:
     ticker = Ticker()
     ticker.start()
     try:
-        with Job("hold", gpus, args.note, "", 1, ticker) as job:
+        with Job("hold", gpus, args.note, "", 1, ticker, count, pool, index) as job:
             job.lock()
-            wait_free(gpus, index, Containers(), "warn", 0)
-            say(f"holding {gpu_names(gpus)} for up to {fmt_duration(args.time)}; Ctrl-C releases")
+            wait_free(job.gpus, index, Containers(), "warn", 0)
+            visible = f" (HIP_VISIBLE_DEVICES={','.join(map(str, job.gpus))})" if pool else ""
+            say(
+                f"holding {gpu_names(job.gpus)}{visible} for up to {fmt_duration(args.time)}; "
+                "Ctrl-C releases"
+            )
             try:
                 time.sleep(args.time)
             except (KeyboardInterrupt, Terminated):
@@ -1736,6 +2106,7 @@ def node_state(lock_dir: str) -> dict:
     tickets = read_tickets(qdir)
     by_pid = {t["pid"]: t for t in tickets}
     claims = active_claims(lock_dir, qdir, tickets, policy, now)
+    reserved = reservations(tickets)
     table, procs = flock_table(), gpu_processes(index)
     numbers = set(range(len(index))) | {g for t in tickets for g in t["gpus"]}
     numbers |= {g for c in claims for g in c["gpus"]}
@@ -1755,6 +2126,10 @@ def node_state(lock_dir: str) -> dict:
             "mode": ticket.get("mode"),
             "locked": ticket.get("locked"),
             "held_by": ticket.get("held_by"),
+            "behind": ticket.get("behind"),
+            "gpus": ticket.get("gpus"),
+            "count": job_count(ticket) if ticket else None,
+            "auto": ticket.get("pool") is not None,
             "long": bool(ticket.get("long")),
             "tracked": bool(ticket),
         }
@@ -1796,9 +2171,12 @@ def node_state(lock_dir: str) -> dict:
                     if t["state"] == STATE_BACKLOG and gpu in t["gpus"]
                 ],
                 "exclusive": next((c for c in claims if gpu in c["gpus"]), None),
+                "reserved": job(reserved[gpu]["pid"]) if gpu in reserved else None,
                 "processes": processes,
             }
         )
+    # Jobs that gpulock places and has not placed yet: one queue for all their GPUs.
+    pool = [t for t in sorted(tickets, key=queue_order) if unplaced(t)]
     return {
         "host": host_name(),
         "version": __version__,
@@ -1807,6 +2185,10 @@ def node_state(lock_dir: str) -> dict:
         "gpu_count": len(index),
         "policy": asdict(policy),
         "gpus": gpus,
+        "any_gpu": {
+            "waiting": [job(t["pid"]) for t in pool if t["state"] == STATE_QUEUED],
+            "backlog": [job(t["pid"]) for t in pool if t["state"] == STATE_BACKLOG],
+        },
     }
 
 
@@ -1828,12 +2210,24 @@ def cmd_status(args) -> int:
         if claim:
             note = f": {claim['note']}" if claim["note"] else ""
             print(f"      exclusive mode of {claim['user']} {describe_claim(claim, now)}{note}")
+        if gpu["reserved"]:
+            print(
+                f"      kept free for the multi-GPU job of {gpu['reserved']['user']} pid "
+                f"{gpu['reserved']['pid']}: no other job starts here before it"
+            )
         for proc in gpu["processes"]:
             flag = "" if holder else "   << in use without its lock"
             print(
                 f"      proc  pid {proc['pid']} {proc['vram'] / 1e9:.1f} GB "
                 f"{proc['container']}: {proc['cmd']}{flag}"
             )
+    pool = state["any_gpu"]
+    if pool["waiting"] or pool["backlog"]:
+        print("any GPU (gpulock places these jobs on the first GPUs that are free)")
+        for job in pool["waiting"]:
+            print(f"      waits {job['text']}")
+        for job in pool["backlog"]:
+            print(f"      backlog {job['text']}")
     return 0
 
 
@@ -1921,7 +2315,10 @@ def cmd_history(args) -> int:
             ran, code = "?", "?"
         else:
             ran, code = fmt_duration(r.get("ran", 0)), r.get("exit", "")
-        remarks = "; ".join(x for x in (states.get(r.get("open"), ""), waited, intruders) if x)
+        placed = "placed by gpulock" if r.get("auto") else ""
+        remarks = "; ".join(
+            x for x in (states.get(r.get("open"), ""), placed, waited, intruders) if x
+        )
         what = r.get("note") or r.get("cmd", "") or r.get("kind", "")
         print(
             f"{clock(r.get('locked', 0), '%m-%d %H:%M'):<12} {r.get('user', '?'):<10} "
@@ -2079,6 +2476,23 @@ def check_for_update(argv: list[str]) -> None:
 # --------------------------------------------------------------------------- command line
 
 
+def add_gpu_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "-g",
+        "--gpus",
+        help="the GPUs: 3 | 0,1 | 0-3 | all. Left out, gpulock picks the first free one; with "
+        "-N, it picks N of these",
+    )
+    parser.add_argument(
+        "-N",
+        "--num-gpus",
+        type=int,
+        metavar="N",
+        help="let gpulock pick N GPUs (of -g, else of all): the first ones that are free. The "
+        "command finds them in $HIP_VISIBLE_DEVICES",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gpulock", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -2087,7 +2501,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     run = sub.add_parser("run", help="queue for GPUs, run a command, release")
-    run.add_argument("-g", "--gpus", required=True, help="3 | 0,1 | 0-3 | all")
+    add_gpu_options(run)
     run.add_argument("-n", "--note", help="what this is (everyone sees it in status and history)")
     run.add_argument(
         "-q",
@@ -2136,7 +2550,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.set_defaults(fn=cmd_run)
 
     hold = sub.add_parser("hold", help="reserve GPUs for interactive work (Ctrl-C releases)")
-    hold.add_argument("-g", "--gpus", required=True)
+    add_gpu_options(hold)
     hold.add_argument("-n", "--note")
     hold.add_argument(
         "-t",

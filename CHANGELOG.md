@@ -1,5 +1,39 @@
 # Changelog
 
+## 2.0.0 (2026-11-26)
+
+### Added
+
+- **Placement**: without `-g`, gpulock picks the GPU. The job waits in one queue for all GPUs
+  and takes the first one that is free (nobody holds it, waits for it, or uses it without the
+  lock), the one idle longest among several. The command gets it in `$HIP_VISIBLE_DEVICES`.
+  `-N N` picks N GPUs, `-g 0-3 -N 1` picks among the named ones; `hold` takes the same
+  options. A user has one job in the queue for any GPU at a time (`-q` raises it).
+- **Multi-GPU jobs go first**: the jobs that run on their GPUs finish, no other job starts there
+  until the multi-GPU job holds all its GPUs, and the jobs that waited go on after it, in
+  their order. Jobs that already wait for one of the locks step back. With `-N`, the first
+  GPUs that become free are taken. A user's own single-GPU jobs do not keep their multi-GPU
+  job in the backlog.
+- `status` shows the queue for any GPU and the GPUs that are kept free for a multi-GPU job;
+  `status --json` has `any_gpu` and per GPU `reserved`. History records gain `auto`, and a
+  wait behind a multi-GPU job is listed in `blocked_by` as `multi-GPU job`.
+
+### Changed
+
+- `-g` is optional for `run` and `hold`. Commands that name their GPUs behave as before,
+  except that they wait behind multi-GPU jobs.
+- A job that gpulock places refuses a `docker exec` / `docker run` that does not pass
+  `HIP_VISIBLE_DEVICES` into the container (`-e HIP_VISIBLE_DEVICES`), a command that sets a GPU
+  number of its own, and a set `$CUDA_VISIBLE_DEVICES` / `$ROCR_VISIBLE_DEVICES`.
+- In exclusive mode, the user's jobs without `-g` run on the GPUs of the mode, and go before the
+  multi-GPU jobs of other users.
+
+### Compatibility
+
+- The GPU locks and the ticket layout are unchanged; tickets gain `count`, `pool` and `behind`.
+  gpulock 1.x skips the tickets of jobs that 2.0 has not placed yet and does not step back for
+  multi-GPU jobs, so all users of a node should update together.
+
 ## 1.1.0 (2026-11-18)
 
 ### Added

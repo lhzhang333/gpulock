@@ -1,6 +1,6 @@
 ---
 name: gpu-lock
-description: Use before running anything on a GPU of a shared node (benchmark, unit test, training, profiling, end-to-end run), and to see who holds or waits for a GPU. gpulock queues GPU jobs fairly between users, detects processes that use a GPU without its lock, reminds you when you queue too much or hold a GPU for too long, and has an exclusive mode for urgent work.
+description: Use before running anything on a GPU of a shared node (benchmark, unit test, training, profiling, end-to-end run), and to see who holds or waits for a GPU. gpulock queues GPU jobs fairly between users, puts a single-GPU job on the first free GPU, lets multi-GPU jobs go first, detects processes that use a GPU without its lock, reminds you when you queue too much or hold a GPU for too long, and has an exclusive mode for urgent work.
 ---
 
 # gpu-lock: share the GPUs of a node fairly
@@ -10,9 +10,11 @@ host and let it wrap the command that uses the GPU, e.g. `docker exec`.
 
 ```bash
 gpulock status                    # per GPU: holder, queue, backlog, exclusive mode, processes
-gpulock run -g 0 -n "llama e2e r1" -- docker exec -e HIP_VISIBLE_DEVICES=0 my_ctr timeout 900 bash run.sh
-gpulock run -g 0 -q 3 -n "kernel bench a" -- ...   # up to 3 of your jobs queued at once (short jobs only)
-gpulock hold -g 0-3 -t 2h -n "debugging"           # interactive work; Ctrl-C releases
+gpulock run -n "unit tests" -- docker exec -e HIP_VISIBLE_DEVICES my_ctr timeout 900 bash test.sh
+gpulock run -g 3 -n "llama e2e r1" -- docker exec -e HIP_VISIBLE_DEVICES=3 my_ctr timeout 900 bash run.sh
+gpulock run -g 0-3 -n "dsv3 4-GPU e2e" -- docker exec -e HIP_VISIBLE_DEVICES=0,1,2,3 my_ctr ...
+gpulock run -q 3 -n "kernel bench a" -- ...   # up to 3 of your jobs queued at once (short jobs only)
+gpulock hold -g 0-3 -t 2h -n "debugging"      # interactive work; Ctrl-C releases
 gpulock exclusive                 # who is in exclusive mode (rule 7 before you turn it on)
 gpulock history --since 24h       # who ran what, who waited for whom, intruders
 ```
@@ -24,17 +26,27 @@ command's.
 
 ## Rules
 
-1. **Wrap every GPU command in `gpulock run`.** `-g` must name the GPUs the command really uses
-   (`HIP_VISIBLE_DEVICES`), `-n` says what it is; everyone sees it in `status`.
+1. **Wrap every GPU command in `gpulock run`.** `-n` says what it is; everyone sees it in
+   `status`.
+   - **Single-GPU job: leave out `-g`.** gpulock puts it on the first GPU that is free and sets
+     `HIP_VISIBLE_DEVICES`. The command must take its GPU from there: pass it into a container
+     with `docker exec -e HIP_VISIBLE_DEVICES ...` (no value), and never write a GPU number into
+     the command. Read the GPU it got from the job's output (`gpulock placed this job on gpuN`).
+   - **`-g` only when the GPU matters**: measurements that are compared with each other run on
+     the same GPU, or the user named a GPU. Then `-g` must name the GPUs the command really uses.
 2. **Lock per run, not per batch.** In a batch script, wrap each run separately, and keep single
    runs under 15 minutes where you can.
-3. **Name all GPUs of a multi-GPU job in one `gpulock run`** (`-g 0-3`).
+3. **Name all GPUs of a multi-GPU job in one `gpulock run`** (`-g 0-3`, or `-N 2` for any two).
+   A multi-GPU job goes first: the jobs on its GPUs finish, no other job starts there, and it
+   starts as soon as it has all its GPUs. Single-GPU jobs wait behind it, and their output says
+   so (`the multi-GPU job of ... goes first`): that is expected, do not work around it.
 4. **Put time limits inside the container** (`docker exec ctr timeout 900 ...`). Killing the
    docker client on the host leaves the container processes on the GPU.
 5. **Fair mode is the default; do not work around it.** Per GPU, one of your jobs is in the
    queue at a time. More jobs wait in your backlog and join the queue by themselves, in order:
    just submit them, in the background, and tell the user what they wait for
-   (`gpulock status`). Do not use plain `flock`, and do not move to a GPU the user did not name.
+   (`gpulock status`). Do not use plain `flock`. When the user named a GPU, use it (`-g`) rather
+   than letting gpulock pick one.
 6. **Use `-q N` only for short jobs.** It lets N of your jobs queue at once, and the other users
    wait behind all of them. Stay at 3 or fewer unless the user says otherwise.
 7. **Exclusive mode needs the user's word.** It puts your jobs first and holds everyone else's
