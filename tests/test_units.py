@@ -253,3 +253,227 @@ class TestClaimEnd:
         old = claim(since=NOW - 4 * 3600, last_active=NOW)
         when, why = self.end(gl, old, [ticket(1, user="boss", state="running")])
         assert when == NOW and why == "the 4h limit"
+
+
+def auto(pid, user="me", pool=(0, 1, 2, 3), count=1, state="queued", **extra):
+    """A job that gpulock places, not placed yet; pid doubles as its arrival time."""
+    data = ticket(pid, user=user, gpus=(), state=state, passed=False, **extra)
+    data.update(pool=list(pool), count=count)
+    return data
+
+
+def test_valid_ticket_of_jobs_that_gpulock_places(gl):
+    assert gl.valid_ticket(auto(1)) and gl.valid_ticket(auto(1, count=4))
+    assert gl.valid_ticket(dict(auto(1), gpus=[2]))  # placed
+    assert not gl.valid_ticket(auto(1, count=5))
+    assert not gl.valid_ticket(auto(1, state="running"))
+    assert not gl.valid_ticket(dict(auto(1), pool=None))
+    assert not gl.valid_ticket(dict(ticket(1), count=2))  # one GPU named, two counted
+    legacy = ticket(1)  # gpulock 1.x writes neither count nor pool
+    assert gl.valid_ticket(legacy) and gl.job_count(legacy) == 1
+
+
+@pytest.mark.parametrize(
+    "gpus, number, expected",
+    [
+        (None, None, ([], 1, [0, 1, 2, 3])),
+        ("2", None, ([2], 1, None)),
+        ("0-3", None, ([0, 1, 2, 3], 4, None)),
+        (None, 2, ([], 2, [0, 1, 2, 3])),
+        ("1-3", 1, ([], 1, [1, 2, 3])),
+        ("0,1", 2, ([0, 1], 2, None)),  # nothing to pick
+        (None, 4, ([0, 1, 2, 3], 4, None)),
+    ],
+)
+def test_requested_gpus(gl, gpus, number, expected):
+    from argparse import Namespace
+
+    assert gl.requested_gpus(Namespace(gpus=gpus, num_gpus=number), 4) == expected
+
+
+def test_requested_gpus_rejects(gl):
+    from argparse import Namespace
+
+    for gpus, number, count in ((None, 5, 4), ("0,1", 3, 4), (None, 0, 4), (None, None, 0)):
+        with pytest.raises(SystemExit):
+            gl.requested_gpus(Namespace(gpus=gpus, num_gpus=number), count)
+    assert gl.requested_gpus(Namespace(gpus=None, num_gpus=None), 1) == ([0], 1, None)
+
+
+@pytest.mark.parametrize(
+    "argv, how",
+    [
+        (["docker", "exec", "-e", "HIP_VISIBLE_DEVICES", "ctr", "python"], "inherit"),
+        (["docker", "exec", "--env=HIP_VISIBLE_DEVICES", "ctr", "python"], "inherit"),
+        (["docker", "exec", "-eHIP_VISIBLE_DEVICES", "ctr", "python"], "inherit"),
+        (["docker", "exec", "-it", "-e", "HIP_VISIBLE_DEVICES=1", "ctr", "x"], "set"),
+        (["docker", "run", "--rm", "--env-file", "f", "image"], "file"),
+        (["docker", "exec", "-e", "A=1", "-w", "/x", "ctr", "-e", "HIP_VISIBLE_DEVICES"], ""),
+        (["docker", "container", "exec", "ctr", "ls"], ""),
+        (["docker", "ps"], None),
+        (["python", "t.py"], None),
+    ],
+)
+def test_docker_env(gl, argv, how):
+    assert gl.docker_env(argv, "HIP_VISIBLE_DEVICES") == how
+
+
+class TestPlacement:
+    """Without -g: one queue for all GPUs, and the first GPU that is idle."""
+
+    def judge(self, gl, job, tickets=(), claims=(), idle=None, **policy):
+        return gl.judge(job, list(tickets), list(claims), gl.Policy(**policy), NOW, idle)
+
+    def test_takes_the_gpu_that_has_been_idle_longest(self, gl):
+        verdict = self.judge(gl, auto(1), idle={0: 50.0, 1: 10.0, 2: 30.0})
+        assert verdict.go and verdict.gpus == [1] and verdict.state == "queued"
+
+    def test_waits_while_no_gpu_is_idle(self, gl):
+        verdict = self.judge(gl, auto(1), idle={})
+        assert not verdict.go and verdict.why == "busy" and verdict.state == "queued"
+        assert "takes the first one that is" in verdict.detail
+        # only the GPUs it may get count
+        assert not self.judge(gl, auto(1, pool=[2, 3]), idle={0: 1.0}).go
+
+    def test_jobs_that_named_a_gpu_go_first_there(self, gl):
+        idle = {0: 1.0, 1: 2.0}
+        for state, passed in (("queued", False), ("queued", True), ("running", False)):
+            named = ticket(5, user="other", gpus=[0], state=state, passed=passed)
+            assert self.judge(gl, auto(1), [named], idle=idle).gpus == [1]
+        # ... but not jobs that wait in their backlog
+        waiting = ticket(5, user="other", gpus=[0], state="backlog")
+        assert self.judge(gl, auto(1), [waiting], idle=idle).gpus == [0]
+
+    def test_earlier_jobs_pick_first(self, gl):
+        idle = {0: 1.0, 1: 2.0}
+        assert self.judge(gl, auto(2), [auto(1, user="other")], idle=idle).gpus == [1]
+        verdict = self.judge(gl, auto(2), [auto(1, user="other")], idle={0: 1.0})
+        assert not verdict.go and "(1 job(s) ahead of it)" in verdict.detail
+        assert self.judge(gl, auto(1), [auto(2, user="other")], idle=idle).gpus == [0]
+        # a job that cannot use the GPU does not take it
+        assert self.judge(gl, auto(2), [auto(1, pool=[3])], idle={0: 1.0}).gpus == [0]
+
+    def test_one_job_of_a_user_waits_for_a_free_gpu_at_a_time(self, gl):
+        verdict = self.judge(gl, auto(2, state="backlog"), [auto(1)], idle={})
+        assert not verdict.go and verdict.state == "backlog" and verdict.why == "slots"
+        assert "in the queue for a free GPU" in verdict.detail
+        assert self.judge(gl, auto(2, state="backlog", slots=2), [auto(1)], idle={}).state == (
+            "queued"
+        )
+        # placed jobs of the user, and jobs of other users, do not count
+        running = dict(auto(1, state="running"), gpus=[0])
+        assert self.judge(gl, auto(2, state="backlog"), [running], idle={1: 1.0}).gpus == [1]
+        assert self.judge(gl, auto(2, state="backlog"), [auto(1, user="b")], idle={}).state == (
+            "queued"
+        )
+
+    def test_backlog_order_is_kept_per_kind_of_job(self, gl):
+        named = ticket(1, gpus=[3], state="backlog")
+        assert self.judge(gl, auto(2, state="backlog"), [named], idle={0: 1.0}).go
+        verdict = self.judge(gl, auto(2, state="backlog"), [auto(1, state="backlog")])
+        assert not verdict.go and verdict.why == "order"
+        assert self.judge(gl, ticket(2, gpus=[3], state="backlog"), [auto(1, state="backlog")]).go
+
+    def test_exclusive_mode_of_others_is_avoided(self, gl):
+        busy = [ticket(1, user="boss", gpus=[0], state="running")]
+        verdict = self.judge(gl, auto(2), busy, [claim()], idle={0: 1.0, 1: 2.0})
+        assert verdict.go and verdict.gpus == [1]
+        verdict = self.judge(gl, auto(2, pool=[0]), busy, [claim()], idle={0: 1.0})
+        assert not verdict.go and verdict.why == "exclusive" and verdict.held_by == "boss"
+
+    def test_in_exclusive_mode_the_jobs_go_to_its_gpus(self, gl):
+        mine = claim(user="me", gpus=[2])
+        verdict = self.judge(gl, auto(1), [], [mine], idle={0: 1.0, 2: 5.0})
+        assert verdict.go and verdict.gpus == [2] and verdict.mode == "exclusive"
+        # jobs of others that the mode holds back do not keep the GPU from its user
+        held = ticket(5, user="other", gpus=[2], passed=False, held_by="me")
+        assert self.judge(gl, auto(1), [held], [mine], idle={2: 5.0}).gpus == [2]
+        assert not self.judge(gl, auto(1), [], [mine], idle={0: 1.0}).go
+
+
+class TestMultiGpu:
+    """A multi-GPU job goes first: no other job starts on its GPUs until it holds them."""
+
+    def judge(self, gl, job, tickets=(), claims=(), idle=None, **policy):
+        return gl.judge(job, list(tickets), list(claims), gl.Policy(**policy), NOW, idle)
+
+    def test_single_gpu_jobs_wait_for_it_even_when_earlier(self, gl):
+        multi = ticket(9, user="other", gpus=[0, 1], passed=False)
+        verdict = self.judge(gl, ticket(5, gpus=[1], passed=False), [multi])
+        assert not verdict.go and verdict.why == "multi" and verdict.behind["pid"] == 9
+        assert "the multi-GPU job of other (pid 9, gpu0,1) goes first" in verdict.detail
+        assert verdict.blocker == ("other", "multi-GPU job")
+        # a job that waits for the GPU lock is sent back (the gate acts on this verdict)
+        assert not self.judge(gl, ticket(5, gpus=[1]), [multi]).go
+        # ... and one that joins the queue keeps its place
+        assert self.judge(gl, ticket(10, gpus=[1], state="backlog"), [multi]).state == "queued"
+        # other GPUs are not affected
+        assert self.judge(gl, ticket(5, gpus=[2], passed=False), [multi]).go
+
+    def test_until_it_holds_its_gpus(self, gl):
+        for state in ("running", "backlog"):
+            multi = ticket(9, user="other", gpus=[0, 1], state=state)
+            assert self.judge(gl, ticket(5, gpus=[1], passed=False), [multi]).go
+        stopped = ticket(9, user="other", gpus=[0, 1], passed=False, stopped=True)
+        assert self.judge(gl, ticket(5, gpus=[1], passed=False), [stopped]).go
+
+    def test_it_waits_for_the_jobs_at_the_lock_to_step_back(self, gl):
+        job = ticket(9, gpus=[0, 1], passed=False)
+        verdict = self.judge(gl, job, [ticket(5, user="other", gpus=[1])])
+        assert not verdict.go and verdict.why == "drain"
+        # not for jobs that are held back, nor for running ones (it waits at the lock)
+        assert self.judge(gl, job, [ticket(5, user="other", gpus=[1], passed=False)]).go
+        assert self.judge(gl, job, [ticket(5, user="other", gpus=[1], state="running")]).go
+
+    def test_earlier_multi_gpu_jobs_go_first(self, gl):
+        earlier = ticket(5, user="other", gpus=[0, 1], passed=False)
+        verdict = self.judge(gl, ticket(9, gpus=[1, 2], passed=False), [earlier])
+        assert not verdict.go and verdict.why == "multi" and verdict.behind["pid"] == 5
+        later = ticket(12, user="other", gpus=[0, 1], passed=False)
+        assert self.judge(gl, ticket(9, gpus=[1, 2], passed=False), [later]).go
+        # the later one still keeps its other GPUs from single-GPU jobs
+        reserved = gl.reservations([later, ticket(9, gpus=[1, 2], passed=False)])
+        assert {g: t["pid"] for g, t in reserved.items()} == {0: 12, 1: 9, 2: 9}
+
+    def test_own_single_gpu_jobs_do_not_keep_it_in_the_backlog(self, gl):
+        mine = [ticket(1, gpus=[0], state="running"), ticket(2, gpus=[1], passed=False)]
+        verdict = self.judge(gl, ticket(9, gpus=[0, 1], state="backlog"), mine)
+        assert verdict.state == "queued" and verdict.depth == 1
+        # ... nor in the backlog: it joins the queue before them
+        in_backlog = mine + [ticket(3, gpus=[0], state="backlog")]
+        verdict = self.judge(gl, ticket(9, gpus=[0, 1], state="backlog"), in_backlog)
+        assert verdict.state == "queued" and verdict.go
+        # but one multi-GPU job of a user at a time, and a single-GPU job waits behind it
+        other_multi = [ticket(1, gpus=[1, 2])]
+        assert self.judge(gl, ticket(9, gpus=[0, 1], state="backlog"), other_multi).why == "slots"
+        assert self.judge(gl, ticket(9, gpus=[1], state="backlog"), other_multi).why == "slots"
+
+    def test_exclusive_mode_beats_it(self, gl):
+        multi = ticket(9, user="other", gpus=[0, 1], passed=False)
+        mine = claim(user="me", gpus=[0])
+        verdict = self.judge(gl, ticket(5, gpus=[0], passed=False), [multi], [mine])
+        assert verdict.go and verdict.mode == "exclusive"
+        # a multi-GPU job that an exclusive mode holds back keeps no GPU
+        held = dict(multi, held_by="boss")
+        assert self.judge(gl, ticket(5, gpus=[1], passed=False), [held]).go
+        assert gl.reservations([held]) == {}
+
+    def test_placed_multi_gpu_job_takes_the_first_free_gpus(self, gl):
+        verdict = self.judge(gl, auto(9, count=2), idle={3: 1.0, 0: 2.0, 1: 3.0})
+        assert verdict.go and verdict.gpus == [0, 3]
+        verdict = self.judge(gl, auto(9, count=2), idle={0: 1.0})
+        assert not verdict.go and verdict.why == "busy" and "waits until 2 of" in verdict.detail
+        # single-GPU jobs at the lock step back first; held ones do not count
+        at_lock = ticket(5, user="other", gpus=[1])
+        assert not self.judge(gl, auto(9, count=2), [at_lock], idle={0: 1.0, 1: 2.0}).go
+        held = ticket(5, user="other", gpus=[1], passed=False)
+        assert self.judge(gl, auto(9, count=2), [held], idle={0: 1.0, 1: 2.0}).gpus == [0, 1]
+
+    def test_waiting_placed_multi_gpu_job_keeps_all_its_gpus(self, gl):
+        waiting = auto(9, user="other", count=2)
+        verdict = self.judge(gl, auto(10), [waiting], idle={0: 1.0, 1: 2.0})
+        assert not verdict.go and verdict.why == "multi" and verdict.behind["pid"] == 9
+        assert self.judge(
+            gl, auto(10, pool=[0, 1]), [auto(9, count=2, pool=[2, 3])], idle={0: 1.0}
+        ).gpus == [0]
+        assert not self.judge(gl, ticket(10, gpus=[3], passed=False), [waiting]).go

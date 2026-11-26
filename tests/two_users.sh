@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Two real users on one lock directory: the caller, and a second uid inside a container that
 # shares the host's process IDs. Checks what one account cannot: that users take turns in fair
-# mode, and that exclusive mode puts its user's jobs first. Needs docker and an image with
-# python3; no GPU. Takes about one minute.
+# mode, that exclusive mode puts its user's jobs first, that a multi-GPU job goes before the
+# other user's jobs, and that users take turns on the GPUs that gpulock picks. Needs docker and
+# an image with python3; no GPU (the 4 GPUs are a fake KFD tree). Takes about two minutes.
 #
 #   IMAGE=python:3.12-slim tests/two_users.sh
 set -euo pipefail
@@ -13,8 +14,14 @@ OTHER_UID=${OTHER_UID:-23456} # must not be an account of this node
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 DIR=$(mktemp -d /tmp/gpulock-two-users.XXXXXX)
 chmod 1777 "$DIR"
-export GPULOCK_DIR=$DIR GPULOCK_KFD=$DIR/no-kfd GPULOCK_UPDATE=off
+export GPULOCK_DIR=$DIR GPULOCK_KFD=$DIR/kfd GPULOCK_UPDATE=off
 ME=$(id -un)
+for n in 0 1 2 3 4; do # node 0 is the CPU
+    mkdir -p "$DIR/kfd/topology/nodes/$n"
+    if [ "$n" = 0 ]; then echo 0; else echo $((1000 + n)); fi >"$DIR/kfd/topology/nodes/$n/gpu_id"
+done
+mkdir -p "$DIR/kfd/proc"
+chmod -R a+rX "$DIR/kfd"
 
 cleanup() {
     docker rm -f "$NAME" >/dev/null 2>&1 || true
@@ -112,5 +119,38 @@ wait
 expect_order "m3 t4 t5"
 theirs history --since 10m | grep -q "$ME .*gpu0 .*ended by the user.*: again" ||
     fail "exclusive mode missing in history: $(theirs history --since 10m)"
+rm "$DIR/history.jsonl"
+
+echo "== 4. a multi-GPU job goes before the other user's jobs on its GPUs"
+theirs run -g 0 -q 2 -n t6 -- sleep 5 2>"$DIR/t6.log" & # runs
+sleep 1
+theirs run -g 0 -q 2 -n t7 -- sleep 1 2>"$DIR/t7.log" & # waits for the lock
+sleep 0.5
+mine run -g 0,1 -n m4 -- sleep 2 2>"$DIR/m4.log" &
+sleep 1.5
+theirs run -q 2 -n a1 -- sleep 1 2>"$DIR/a1.log" & # gpulock places it: not on gpu0 or gpu1
+wait
+expect_order "t6 a1 m4 t7"
+[ "$(query 'runs["a1"]["gpus"] in ([2], [3])')" = True ] || fail "a1 on $(query 'runs["a1"]["gpus"]')"
+[ "$(query "[b['user'] for b in runs['t7']['blocked_by'] if b['what'] == 'multi-GPU job']")" = "['$ME']" ] ||
+    fail "the wait behind the multi-GPU job is not recorded: $(query 'runs["t7"]["blocked_by"]')"
+grep -q "the multi-GPU job of $ME (pid .*gpu0,1) \"m4\" goes first" "$DIR/t7.log" ||
+    fail "t7 was not told why it waits: $(cat "$DIR/t7.log")"
+rm "$DIR/history.jsonl"
+
+echo "== 5. placed by gpulock: one queue for both GPUs, and the users take turns"
+for n in 1 2 3 4; do
+    mine run -g 0,1 -N 1 -n "p$n" -- sleep 3 2>"$DIR/p$n.log" &
+    sleep 0.3
+done
+sleep 1.5
+theirs run -g 0,1 -N 1 -n q1 -- sleep 1 2>"$DIR/q1.log"
+wait
+echo "   order: $(query order)"
+[ "$(query 'sorted(runs["p1"]["gpus"] + runs["p2"]["gpus"])')" = "[0, 1]" ] ||
+    fail "p1 and p2 did not run side by side"
+# p4 was submitted before q1, but q1 runs first: one job of each user waits for a GPU at a time
+[ "$(query 'runs["p4"]["queued"] < runs["q1"]["queued"] and runs["q1"]["locked"] <= runs["p4"]["locked"]')" = True ] ||
+    fail "the users did not take turns: $(query order)"
 
 echo "PASS"
