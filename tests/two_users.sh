@@ -2,8 +2,9 @@
 # Two real users on one lock directory: the caller, and a second uid inside a container that
 # shares the host's process IDs. Checks what one account cannot: that users take turns in fair
 # mode, that exclusive mode puts its user's jobs first, that a multi-GPU job goes before the
-# other user's jobs, and that users take turns on the GPUs that gpulock picks. Needs docker and
-# an image with python3; no GPU (the 4 GPUs are a fake KFD tree). Takes about two minutes.
+# other user's jobs, that users take turns on the GPUs that gpulock picks, and that a single-GPU
+# job waits for the other user's multi-GPU jobs for a limited time only. Needs docker and an
+# image with python3; no GPU (the 4 GPUs are a fake KFD tree). Takes about two minutes.
 #
 #   IMAGE=python:3.12-slim tests/two_users.sh
 set -euo pipefail
@@ -152,5 +153,26 @@ echo "   order: $(query order)"
 # p4 was submitted before q1, but q1 runs first: one job of each user waits for a GPU at a time
 [ "$(query 'runs["p4"]["queued"] < runs["q1"]["queued"] and runs["q1"]["locked"] <= runs["p4"]["locked"]')" = True ] ||
     fail "the users did not take turns: $(query order)"
+rm "$DIR/history.jsonl"
+
+echo "== 6. a single-GPU job waits for the other user's multi-GPU jobs for a limited time"
+echo '{"single_wait": "4s"}' >"$DIR/config.json"
+mine run -g 0-3 -q 3 -n c1 -- sleep 8 2>"$DIR/c1.log" & # runs
+sleep 1
+theirs run -g 0 -n u1 -- sleep 2 2>"$DIR/u1.log" & # steps back for c2, for 4 s
+sleep 1
+mine run -g 0-3 -q 3 -n c2 -- sleep 1 2>"$DIR/c2.log" & # the next job of the chain
+sleep 5.5
+theirs status >"$DIR/status.theirs"
+wait
+expect_order "c1 u1 c2"
+grep -q "\[fair, behind the single-GPU job of $OTHER_UID (pid .*)\]" "$DIR/status.theirs" ||
+    fail "the multi-GPU job that gives way in status: $(cat "$DIR/status.theirs")"
+grep -q "the single-GPU job of $OTHER_UID (pid .*gpu0) \"u1\" has waited 4s in the queue and goes first" "$DIR/c2.log" ||
+    fail "c2 was not told why it waits: $(cat "$DIR/c2.log")"
+grep -q "When this job has waited 4s in the queue" "$DIR/u1.log" ||
+    fail "u1 was not told about the limit: $(cat "$DIR/u1.log")"
+[ "$(query "[b['user'] for b in runs['c2']['blocked_by'] if b['what'] == 'single-GPU job']")" = "['$OTHER_UID']" ] ||
+    fail "the wait for the single-GPU job is not recorded: $(query 'runs["c2"]["blocked_by"]')"
 
 echo "PASS"

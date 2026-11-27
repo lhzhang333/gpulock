@@ -6,6 +6,7 @@ them, and the test decides which of them look in use. No real GPU is touched.
 
 import os
 import sys
+import time
 
 from test_cli import holder, notes, what
 
@@ -196,3 +197,68 @@ def test_a_placed_multi_gpu_job_gets_the_first_gpus_that_are_free(node):
     assert ended["pair"]["locked"] >= ended["r2"]["end"]
     assert ended["late"]["locked"] >= ended["pair"]["end"]
     assert ended["pair"]["end"] <= ended["r0"]["end"]  # did not wait for gpu0
+
+
+# --------------------------------------------------------------------------- the wait limit
+
+
+def status_with(node, text):
+    """The text of `status` once it has `text` in it."""
+    return node.wait_until(
+        lambda: (lambda shown: shown if text in shown else None)(node.run("status").stdout),
+        what=f"status to show {text!r}",
+    )
+
+
+def test_a_single_gpu_job_waits_for_multi_gpu_jobs_for_a_limited_time(node):
+    node.fake_gpus(2)
+    node.configure(single_wait="4s")
+    m1 = node.start("run", "-g", "0,1", "-q", "6", "-n", "m1", "--", "sleep", "8")
+    node.wait_until(lambda: holder(node) == "m1", what="m1 to hold the GPUs")
+    single = node.start("run", "-g", "0", "-q", "6", "-n", "single", "--", "sleep", "2")
+    node.wait_until(lambda: notes(node.gpu(0)["waiting"]) == ["single"], what="single in the queue")
+    m2 = node.start("run", "-g", "0,1", "-q", "6", "-n", "m2", "--", "sleep", "1")
+    # first the multi-GPU job goes before it, as ever ...
+    status_with(node, "behind the multi-GPU job of")
+    # ... and when it has waited 4 s, the multi-GPU job steps back from the lock for it
+    text = status_with(node, "behind the single-GPU job of")
+    assert "after the single-GPU jobs that joined the queue before it" in text
+    assert "has waited 4s" in text
+    state = node.gpu(1)
+    assert what(state["reserved"]) == "m2" and what(state["reserved_after"]) == "single"
+    assert [job.wait(timeout=40) for job in (m1, single, m2)] == [0, 0, 0]
+    ended = node.ended()
+    assert ended["m1"]["end"] <= ended["single"]["locked"]
+    assert ended["single"]["end"] <= ended["m2"]["locked"]  # it ran before the multi-GPU job
+    waits = [b for b in ended["m2"]["blocked_by"] if b["what"] == "single-GPU job"]
+    assert waits and waits[0]["user"] == ended["single"]["user"] and waits[0]["waited"] >= 2
+    assert "has waited 4s in the queue and goes first" in m2.stderr.read()
+    told = single.stderr.read()
+    assert "When this job has waited 4s in the queue, the multi-GPU jobs that joined" in told
+
+
+def test_single_gpu_jobs_go_together_when_one_has_waited(node):
+    node.fake_gpus(4)
+    node.configure(single_wait="5s")
+    m1 = node.start("run", "-g", "0-3", "-q", "6", "-n", "m1", "--", "sleep", "9")
+    node.wait_until(lambda: holder(node) == "m1", what="m1 to hold the GPUs")
+    first = node.start("run", "-g", "0", "-q", "6", "-n", "first", "--", "sleep", "3")
+    node.wait_until(lambda: notes(node.gpu(0)["waiting"]) == ["first"], what="first in the queue")
+    time.sleep(3.5)
+    other = node.start("run", "-q", "6", "-n", "other", "--", "sleep", "1")  # any GPU
+    node.wait_until(
+        lambda: notes(node.status()["any_gpu"]["waiting"]) == ["other"], what="other in the queue"
+    )
+    m2 = node.start("run", "-g", "0-3", "-q", "6", "-n", "m2", "--", "sleep", "1")
+    status_with(node, "behind the single-GPU job of")
+    late = node.start("run", "-g", "1", "-q", "6", "-n", "late", "--", "true")
+    assert [job.wait(timeout=40) for job in (m1, first, other, m2, late)] == [0] * 5
+    ended = node.ended()
+    # `first` had waited 5 s: m2 waited for it, and `other`, which joined the queue before m2,
+    # ran beside it on a GPU that would have been kept free otherwise
+    assert ended["first"]["end"] <= ended["m2"]["locked"]
+    assert ended["other"]["gpus"] != [0]
+    assert ended["other"]["locked"] < ended["first"]["end"]
+    assert ended["other"]["end"] <= ended["m2"]["locked"]
+    # a single-GPU job that came after m2 waits for it
+    assert ended["late"]["locked"] >= ended["m2"]["end"]

@@ -4,7 +4,8 @@ Fair sharing of the GPUs of a multi-user node.
 
 `gpulock` puts one lock on every GPU and a first-come, first-served queue in front of it. A
 single-GPU job goes to the first GPU that is free, unless it names one; a multi-GPU job goes
-first. By default every user has one job in the queue at a time, so users take turns. A user
+first, but no single-GPU job waits for multi-GPU jobs for more than 10 minutes. By default
+every user has one job in the queue at a time, so users take turns. A user
 with urgent work can turn on exclusive mode and go first until it is turned off again. It is a
 single Python file that needs only the standard library, and it is written for nodes where most
 jobs are started by coding agents.
@@ -45,7 +46,8 @@ All users of a node should run the same version. Users of an older gpulock, or o
 `flock <lock dir>/gpu<N>.lock <command>`, still exclude everyone else correctly, but the queue
 rules below do not apply to them: they queue directly on the lock, also during someone's
 exclusive mode, and they do not step back for a multi-GPU job. gpulock 1.x does not see the
-jobs that 2.0 places before they are placed.
+jobs that 2.0 places before they are placed. The wait limit of single-GPU jobs (2.1) holds
+between jobs of 2.1 and later; towards a job of 2.0, both sides keep the order of 2.0.
 
 ## Sharing rules
 
@@ -79,6 +81,30 @@ A job on several GPUs (`-g 0-3`, `-N 2`) goes before the single-GPU jobs:
 - Exclusive mode comes before it: the jobs of the user in exclusive mode go before the
   multi-GPU jobs of others, and a multi-GPU job that an exclusive mode holds back keeps no GPU
   free.
+
+### ... but a single-GPU job waits for them for 10 minutes at most
+
+When users run one multi-GPU job after the other, there is always one in the queue, and by the
+rule above a single-GPU job would never start. So the rule has a limit, `single_wait`:
+
+- **Once a single-GPU job has waited 10 minutes in the queue, the multi-GPU jobs that joined
+  the queue after it wait until it has run.** The time counts from when the job joined the
+  queue (not its user's backlog), whatever it waited for.
+- Multi-GPU jobs that joined the queue before it still go first, and so does one that already
+  takes its GPUs. One that only waits for its first GPU steps back.
+- While a multi-GPU job waits for such a job, **the other single-GPU jobs that joined the queue
+  before that multi-GPU job go on too**, also those that have not waited 10 minutes yet: they
+  run side by side on the GPUs that would stand free otherwise, instead of holding up one
+  multi-GPU job after the other. Single-GPU jobs that came after the multi-GPU job wait for
+  it, as ever, so it waits for a limited number of jobs.
+- Both jobs say so in their output, `status` shows whom a multi-GPU job waits for, and the
+  history lists the wait as `single-GPU job`.
+
+A single-GPU job therefore waits for the multi-GPU jobs that came after it for 10 minutes at
+most, plus the job that runs at that moment; and a multi-GPU job waits at most for the
+single-GPU jobs that were in the queue before it.
+With `"single_wait": 0` single- and multi-GPU jobs are plain first come, first served; a very
+long time (`"1000h"`) gives multi-GPU jobs the unlimited right of way of 2.0.
 
 ### Fair mode (the default)
 
@@ -182,6 +208,7 @@ or the owner of the lock directory owns it. The defaults:
 {
   "queue_warn": 3,
   "hold_warn": "15m",
+  "single_wait": "10m",
   "exclusive_grace": "5m",
   "exclusive_idle": "15m",
   "exclusive_max": "4h"

@@ -305,6 +305,7 @@ def test_status_and_history_text(node, gl):
     assert state["policy"] == {
         "queue_warn": 3,
         "hold_warn": 900,
+        "single_wait": 600,
         "exclusive_grace": 300,
         "exclusive_idle": 900,
         "exclusive_max": 14400,

@@ -39,7 +39,11 @@ command's.
 3. **Name all GPUs of a multi-GPU job in one `gpulock run`** (`-g 0-3`, or `-N 2` for any two).
    A multi-GPU job goes first: the jobs on its GPUs finish, no other job starts there, and it
    starts as soon as it has all its GPUs. Single-GPU jobs wait behind it, and their output says
-   so (`the multi-GPU job of ... goes first`): that is expected, do not work around it.
+   so (`the multi-GPU job of ... goes first`): that is expected, do not work around it. The
+   wait has a limit: a single-GPU job that has waited 10 minutes in the queue goes before the
+   multi-GPU jobs that came after it (`... has waited 10m in the queue and goes first` in the
+   output of the multi-GPU job). Do not ask for more GPUs than a job uses, and do not use
+   plain `flock`, to get a single-GPU job through sooner.
 4. **Put time limits inside the container** (`docker exec ctr timeout 900 ...`). Killing the
    docker client on the host leaves the container processes on the GPU.
 5. **Fair mode is the default; do not work around it.** Per GPU, one of your jobs is in the

@@ -23,6 +23,8 @@ Sharing rules (README.md has the details):
                   those GPUs; with -g and -N it gets N of them.
   multi-GPU jobs  A job on several GPUs goes first. The jobs that run on its GPUs finish, no
                   other job starts there until it has started, and the others go on after it.
+                  A single-GPU job steps back for them for 10 minutes at most: after that, the
+                  multi-GPU jobs that joined the queue after it wait until it has run.
   fair mode       The default. The GPU queue is first come, first served, and a user has one job
                   in it at a time; further jobs wait in the user's own backlog and join the
                   queue by themselves. `-q N` lets N jobs of the user queue at once, for jobs
@@ -64,7 +66,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 KFD_ROOT = os.environ.get("GPULOCK_KFD", "/sys/class/kfd/kfd")  # the override is for tests
 DEFAULT_LOCK_DIR = "/var/tmp/gpu-locks"
@@ -588,6 +590,7 @@ class Policy:
 
     queue_warn: int = 3  # remind a user who has more jobs than this in the queue of one GPU
     hold_warn: float = 15 * 60  # remind the owner when a job has held a GPU this long
+    single_wait: float = 10 * 60  # a single-GPU job steps back for multi-GPU jobs this long
     exclusive_grace: float = 5 * 60  # exclusive mode: others go on after this long without a job
     exclusive_idle: float = 15 * 60  # exclusive mode ends after this long without a job
     exclusive_max: float = 4 * 3600  # exclusive mode ends after this long in any case
@@ -664,7 +667,7 @@ class Ticket:
             "state": STATE_BACKLOG,
             "passed": False,  # queued, and gone on to the GPU locks
             "held_by": None,  # queued, and kept from them by this user's exclusive mode
-            "behind": None,  # queued, and kept from them by this multi-GPU job (text)
+            "behind": None,  # queued, and kept from them by this job, which goes first (text)
             "submitted": round(now, 2),
             "ver": __version__,
         }
@@ -772,6 +775,27 @@ def submission_order(ticket: dict) -> tuple:
 def queue_order(ticket: dict) -> tuple:
     """The order in which queued jobs go on: by the time they joined the queue."""
     return (ticket.get("admitted") or ticket.get("submitted", 0), ticket.get("pid", 0))
+
+
+def knows_single_wait(ticket: dict) -> bool:
+    """Whether the gpulock of a job has the wait limit of single-GPU jobs (2.1 and later).
+
+    The limit takes both sides: a single-GPU job that goes on, and a multi-GPU job that waits
+    for it. Towards a job of an older gpulock, everyone behaves as before.
+    """
+    match = re.match(r"(\d+)\.(\d+)", str(ticket.get("ver") or ""))
+    return bool(match) and (int(match.group(1)), int(match.group(2))) >= (2, 1)
+
+
+def waited_out(ticket: dict, policy: Policy, now: float) -> bool:
+    """Whether a single-GPU job waited policy.single_wait in the queue: until now, or until it
+    got its GPU."""
+    joined = queue_order(ticket)[0]
+    if ticket["state"] == STATE_QUEUED:
+        return now - joined >= policy.single_wait
+    if ticket["state"] == STATE_RUNNING:
+        return (ticket.get("locked") or 0) - joined >= policy.single_wait
+    return False
 
 
 _ADMISSION = threading.RLock()
@@ -922,12 +946,14 @@ class Verdict:
 
     go: bool  # block on the GPU locks
     state: str  # backlog, or in the queue
-    why: str = ""  # what it waits for: order | slots | exclusive | multi | drain | busy
+    why: str = ""  # what it waits for: order | slots | exclusive | multi | single | drain | busy
     detail: str = ""  # ... as a sentence for its owner
     mode: str = MODE_FAIR
     depth: int = 1  # the user's jobs in the queue of one GPU, this one included
     held_by: str | None = None  # the user whose exclusive mode holds it back
-    behind: dict | None = None  # the ticket of the multi-GPU job that goes first
+    # the ticket of the job that goes first: a multi-GPU job, or for a multi-GPU job the
+    # single-GPU job that has waited long enough
+    behind: dict | None = None
     gpus: list[int] | None = None  # where gpulock places a job that goes on
 
     @property
@@ -936,7 +962,7 @@ class Verdict:
         if self.held_by:
             return self.held_by, "exclusive mode"
         if self.behind:
-            return self.behind["user"], "multi-GPU job"
+            return self.behind["user"], f"{job_size(self.behind)}-GPU job"
         return None
 
 
@@ -972,14 +998,69 @@ def reservations(tickets: list[dict]) -> dict[int, dict]:
     return out
 
 
-def describe_multi(ticket: dict) -> str:
+def singles_ahead(
+    turn: tuple, want: set[int], named: bool, tickets: list[dict], policy: Policy, now: float
+) -> list[dict]:
+    """The single-GPU jobs that a waiting multi-GPU job waits for, earliest first.
+
+    turn, want, named: the multi-GPU job's place in the queue, its GPUs, and whether it has
+    them by name (or placed by gpulock already); tickets: the other live tickets.
+
+    A single-GPU job steps back for multi-GPU jobs for policy.single_wait at most. Once it has
+    waited that long in the queue, the multi-GPU jobs that joined the queue after it wait for
+    it: until it has gone on to a GPU when gpulock still places them (they take other GPUs),
+    else until it has run. Jobs that an exclusive mode holds back, stopped ones and those of a
+    gpulock without the limit cannot go on by it, so nobody waits for them.
+    """
+    out = []
+    for t in sorted(tickets, key=queue_order):
+        if queue_order(t) >= turn:
+            break
+        if is_multi(t) or t.get("stopped") or t.get("held_by") or not knows_single_wait(t):
+            continue
+        if not want & reach(t) or not waited_out(t, policy, now):
+            continue
+        if t["state"] == STATE_RUNNING:
+            # It went before the multi-GPU job, which waits until it has ended.
+            if named and (t.get("locked") or 0) >= turn[0]:
+                out.append(t)
+        elif named or not t.get("passed"):
+            out.append(t)
+    return out
+
+
+def first_ahead(multi: dict, tickets: list[dict], policy: Policy, now: float) -> dict | None:
+    """The single-GPU job that a queued multi-GPU job gives way to, if any.
+
+    While it gives way, the multi-GPU job keeps its GPUs free only from the jobs that joined
+    the queue after it: the single-GPU jobs before it go on, also those that have not waited
+    long yet, so that they run side by side rather than one wait limit after the other. A
+    multi-GPU job that has gone on to the GPU locks, one in exclusive mode and one of a
+    gpulock without the limit do not give way.
+    """
+    if multi.get("passed") or multi.get("mode") == MODE_EXCLUSIVE or not knows_single_wait(multi):
+        return None
+    others = [t for t in tickets if t is not multi]
+    ahead = singles_ahead(
+        queue_order(multi), reach(multi), not unplaced(multi), others, policy, now
+    )
+    return ahead[0] if ahead else None
+
+
+def job_size(ticket: dict) -> str:
+    return "multi" if is_multi(ticket) else "single"
+
+
+def describe_job(ticket: dict) -> str:
     """'the multi-GPU job of bob (pid 4410, gpu0,1,2,3) "e2e"'."""
     if ticket["gpus"]:
         where = gpu_names(ticket["gpus"])
     else:
         where = f"{job_count(ticket)} of {gpu_names(reach(ticket))}"
     note = f' "{one_line(ticket["note"], 60)}"' if ticket.get("note") else ""
-    return f"the multi-GPU job of {ticket['user']} (pid {ticket['pid']}, {where}){note}"
+    return (
+        f"the {job_size(ticket)}-GPU job of {ticket['user']} (pid {ticket['pid']}, {where}){note}"
+    )
 
 
 def judge(
@@ -1002,6 +1083,8 @@ def judge(
     A job that gpulock places waits in one queue for all GPUs instead and takes the first
     one that is idle, so the jobs that named a GPU go first there.
     Multi-GPU jobs go first: no other job goes on to their GPUs until they hold them.
+    A single-GPU job steps back for them for policy.single_wait at most; then the multi-GPU
+    jobs that joined the queue after it wait for it (singles_ahead, first_ahead).
     Exclusive mode: the jobs of its user skip the slots and go before multi-GPU jobs of other
     users. Queued jobs of the other users stay in the queue; one at a time goes on when that
     user has had no job for a while.
@@ -1069,18 +1152,50 @@ def judge(
     reserved = reservations(live)
     if own:  # the jobs of an exclusive mode go before the multi-GPU jobs of other users
         reserved = {g: t for g, t in reserved.items() if t["user"] == user}
+    gave: dict[int, dict] = {}  # the GPUs of later multi-GPU jobs that give way to this job
+    ahead_singles: list[dict] = []  # the single-GPU jobs that this multi-GPU job waits for
     if multi:  # among multi-GPU jobs, the earlier ones go first
         reserved = {g: t for g, t in reserved.items() if queue_order(t) < my_turn}
+        if not own:
+            ahead_singles = singles_ahead(my_turn, want, placed, live, policy, now)
+    else:
+        # A multi-GPU job that waits for a single-GPU job (single_wait) lets all single-GPU
+        # jobs go on that joined the queue before it.
+        crowd = live + [dict(job, ver=__version__)]
+        for g, t in reserved.items():
+            if queue_order(t) > my_turn and first_ahead(t, crowd, policy, now):
+                gave[g] = t
+        reserved = {g: t for g, t in reserved.items() if g not in gave}
     kept = sorted(want & set(reserved))
+
+    def behind_multi(front: dict, tail: str) -> Verdict:
+        detail = (
+            f"{describe_job(front)} goes first: no other job starts on {gpu_names(kept)} {tail}"
+        )
+        if not multi and queue_order(front) > my_turn and knows_single_wait(front):
+            if not waited_out(dict(job, state=STATE_QUEUED), policy, now):
+                detail += (
+                    f". When this job has waited {fmt_duration(policy.single_wait)} in the "
+                    "queue, the multi-GPU jobs that joined the queue after it wait for it"
+                )
+        return Verdict(False, STATE_QUEUED, "multi", detail, mode, depth, behind=front)
+
+    def behind_single() -> Verdict:
+        front = ahead_singles[0]
+        detail = (
+            f"{describe_job(front)} has waited {fmt_duration(policy.single_wait)} in the queue "
+            "and goes first, with the single-GPU jobs that joined the queue before this job. "
+            "This job keeps its place in the queue and goes on after it"
+        )
+        return Verdict(False, STATE_QUEUED, "single", detail, mode, depth, behind=front)
+
     if placed:
         if kept:
-            front = reserved[kept[0]]
-            detail = (
-                f"{describe_multi(front)} goes first: no other job starts on {gpu_names(kept)} "
-                "before it. This job keeps its place in the queue and goes on after it"
-            )
-            return Verdict(False, STATE_QUEUED, "multi", detail, mode, depth, behind=front)
+            tail = "before it. This job keeps its place in the queue and goes on after it"
+            return behind_multi(reserved[kept[0]], tail)
         if multi:
+            if ahead_singles:
+                return behind_single()
             # The single-GPU jobs that already wait for the locks of its GPUs step back first.
             stepping = sorted(
                 g
@@ -1106,11 +1221,17 @@ def judge(
     # gpulock places the job: on GPUs that nobody holds, uses or waits for. A multi-GPU job
     # goes before the single-GPU jobs that wait for its GPUs; other jobs leave them alone.
     free_gpus = set(want) - set(kept)
+    giving = {t["pid"] for t in gave.values()}
     for t in live:
         if t["state"] == STATE_RUNNING or (t["state"] == STATE_QUEUED and t.get("passed")):
             free_gpus -= set(t["gpus"])
         elif t["state"] == STATE_QUEUED and not multi and t.get("held_by") != user:
-            free_gpus -= set(t["gpus"])
+            if t["pid"] in giving:
+                continue  # the multi-GPU job waits for this job, not for its GPUs
+            # ... and the jobs that wait behind that multi-GPU job do not wait for a GPU yet
+            free_gpus -= {
+                g for g in t["gpus"] if g not in gave or queue_order(t) < queue_order(gave[g])
+            }
     free = sorted((g for g in free_gpus if g in (idle or {})), key=lambda g: (idle[g], g))
     ahead = 0
     if not multi:  # earlier single-GPU jobs that gpulock places take theirs first
@@ -1123,6 +1244,8 @@ def judge(
                 if theirs and not t.get("held_by"):
                     free.remove(theirs[0])
     if len(free) >= count:
+        if ahead_singles:
+            return behind_single()
         return Verdict(True, STATE_QUEUED, mode=mode, depth=depth, gpus=sorted(free[:count]))
     if multi:
         detail = (
@@ -1131,12 +1254,9 @@ def judge(
         )
         return Verdict(False, STATE_QUEUED, "busy", detail, mode, depth)
     if len(kept) == len(want):
-        front = reserved[kept[0]]
-        detail = (
-            f"{describe_multi(front)} goes first: no other job starts on {gpu_names(kept)} "
-            "before it. This job takes the first GPU that is free after that"
+        return behind_multi(
+            reserved[kept[0]], "before it. This job takes the first GPU that is free after that"
         )
-        return Verdict(False, STATE_QUEUED, "multi", detail, mode, depth, behind=front)
     detail = (
         f"no GPU of {gpu_names(want)} is free: this job takes the first one that is "
         f"({ahead} job(s) ahead of it)"
@@ -1529,7 +1649,8 @@ class Job:
         self.t_queue = time.time()
         self.t_lock = 0.0
         self.backlog = 0.0  # time spent in the user's backlog
-        # time spent behind each user's exclusive mode or multi-GPU jobs: {(user, what): s}
+        # time spent behind each user's exclusive mode, multi-GPU jobs, or single-GPU jobs
+        # that had waited long enough: {(user, what): s}
         self.held: dict[tuple[str, str], float] = {}
         self.next_check = 0.0
         self.touched = 0.0
@@ -1641,7 +1762,9 @@ class Job:
                 changes["held_by"] = verdict.held_by
                 front = verdict.behind
                 changes["behind"] = (
-                    f"the multi-GPU job of {front['user']} (pid {front['pid']})" if front else None
+                    f"the {job_size(front)}-GPU job of {front['user']} (pid {front['pid']})"
+                    if front
+                    else None
                 )
                 if verdict.go and verdict.gpus:
                     changes["gpus"] = self.gpus = verdict.gpus
@@ -1691,8 +1814,9 @@ class Job:
 
     def watch_gate(self) -> None:
         """While the job waits for its first GPU lock: when the exclusive mode of another user
-        begins, or its user comes back with a job, or a multi-GPU job that goes first comes, take
-        the job out of the kernel's queue."""
+        begins, or its user comes back with a job, or a multi-GPU job that goes first comes, or
+        (for a multi-GPU job) a single-GPU job has waited long enough, take the job out of the
+        kernel's queue."""
         if not self.armed:
             return
         now = time.time()
@@ -1700,12 +1824,14 @@ class Job:
         claims = active_claims(self.lock_dir, self.qdir, everyone, self.policy, now)
         others = [t for t in everyone if t["pid"] != self.ticket["pid"]]
         mine = set(self.gpus)
-        if not any(c["user"] != self.user and set(c["gpus"]) & mine for c in claims) and not (
-            mine & set(reservations(others))
+        if (
+            self.count < 2
+            and not any(c["user"] != self.user and set(c["gpus"]) & mine for c in claims)
+            and not mine & set(reservations(others))
         ):
             return
         verdict = judge(self.ticket.data, others, claims, self.policy, now)
-        if not verdict.go and verdict.why in ("exclusive", "multi") and self.armed:
+        if not verdict.go and verdict.why in ("exclusive", "multi", "single") and self.armed:
             signal.pthread_kill(threading.main_thread().ident, signal.SIGUSR1)
 
     # ------------------------------------------------------------------ exclusive mode, own side
@@ -2107,6 +2233,12 @@ def node_state(lock_dir: str) -> dict:
     by_pid = {t["pid"]: t for t in tickets}
     claims = active_claims(lock_dir, qdir, tickets, policy, now)
     reserved = reservations(tickets)
+    # {pid of a multi-GPU job: the single-GPU job it gives way to}
+    gives_way = {}
+    for multi in {t["pid"]: t for t in reserved.values()}.values():
+        first = first_ahead(multi, tickets, policy, now)
+        if first:
+            gives_way[multi["pid"]] = first["pid"]
     table, procs = flock_table(), gpu_processes(index)
     numbers = set(range(len(index))) | {g for t in tickets for g in t["gpus"]}
     numbers |= {g for c in claims for g in c["gpus"]}
@@ -2172,6 +2304,11 @@ def node_state(lock_dir: str) -> dict:
                 ],
                 "exclusive": next((c for c in claims if gpu in c["gpus"]), None),
                 "reserved": job(reserved[gpu]["pid"]) if gpu in reserved else None,
+                "reserved_after": (
+                    job(gives_way[reserved[gpu]["pid"]])
+                    if gpu in reserved and reserved[gpu]["pid"] in gives_way
+                    else None
+                ),
                 "processes": processes,
             }
         )
@@ -2211,10 +2348,19 @@ def cmd_status(args) -> int:
             note = f": {claim['note']}" if claim["note"] else ""
             print(f"      exclusive mode of {claim['user']} {describe_claim(claim, now)}{note}")
         if gpu["reserved"]:
-            print(
+            kept = (
                 f"      kept free for the multi-GPU job of {gpu['reserved']['user']} pid "
-                f"{gpu['reserved']['pid']}: no other job starts here before it"
+                f"{gpu['reserved']['pid']}"
             )
+            first = gpu.get("reserved_after")
+            if first:
+                limit = fmt_duration(state["policy"]["single_wait"])
+                print(
+                    f"{kept}, after the single-GPU jobs that joined the queue before it: that "
+                    f"of {first['user']} pid {first['pid']} has waited {limit}"
+                )
+            else:
+                print(f"{kept}: no other job starts here before it")
         for proc in gpu["processes"]:
             flag = "" if holder else "   << in use without its lock"
             print(

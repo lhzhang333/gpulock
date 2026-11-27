@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.1.0 (2026-11-27)
+
+### Added
+
+- **Wait limit of single-GPU jobs** (`single_wait`, 10 minutes by default, in `config.json`).
+  With users who run one multi-GPU job after the other, a multi-GPU job was always in the
+  queue, and a single-GPU job never started (seen: 45 minutes and counting behind 4-GPU jobs
+  of 1 to 3 minutes). Now a single-GPU job steps back for multi-GPU jobs for `single_wait` at
+  most: once it has waited that long in the queue, the multi-GPU jobs that joined the queue
+  after it wait until it has run. A multi-GPU job that waits for its first GPU steps back for
+  it; one that already holds a GPU, and those that joined the queue before the single-GPU job,
+  still go first.
+- While a multi-GPU job waits for such a job, the single-GPU jobs that joined the queue
+  before that multi-GPU job go on too and run side by side; later ones wait for it, so it
+  waits for a limited number of jobs. `"single_wait": 0` is plain first come, first served
+  between single- and multi-GPU jobs.
+- `status` shows the single-GPU job that a multi-GPU job waits for (`behind the single-GPU job
+  of ...`, and `kept free for ..., after the single-GPU jobs that joined the queue before
+  it`); `status --json` has `reserved_after` per GPU and `single_wait` in `policy`. The wait
+  is listed in `blocked_by` of the history as `single-GPU job`.
+
+### Compatibility
+
+- The limit holds between jobs of 2.1 and later. A job of 2.0 neither gives way nor is given
+  way to: towards it, both sides keep the order of 2.0.
+
 ## 2.0.0 (2026-11-26)
 
 ### Added
